@@ -1,0 +1,4 @@
+先装 Node.js 20+（一路下一步）
+解压压缩包，双击 start.bat —— 第一次会自动装依赖并启动，同时生成 .env 文件
+打开 .env，把 VIDU_API_KEY= 后面填上 Vidu 密钥（vda_ 开头），关掉窗口再双击一次 start.bat
+浏览器打开 http://localhost:8787 就能用了

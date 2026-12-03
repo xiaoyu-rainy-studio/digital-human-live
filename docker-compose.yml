@@ -1,0 +1,13 @@
+services:
+  digital-human-live:
+    build: .
+    ports:
+      - "8787:8787"
+    env_file:
+      - .env
+    environment:
+      # 容器内数据目录固定；PUBLIC_BASE_URL 需改成对外可达地址
+      DATA_DIR: /app/data
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped

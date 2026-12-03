@@ -1,0 +1,22 @@
+{
+  "name": "digital-human-live",
+  "version": "1.0.0",
+  "private": true,
+  "description": "实时数字人对话 · Realtime Digital Human Live（默认对接 Vidu S1 Live API，支持自定义兼容端点）",
+  "license": "MIT",
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "npm run dev --workspace server & npm run dev --workspace web",
+    "dev:server": "npm run dev --workspace server",
+    "dev:web": "npm run dev --workspace web",
+    "build": "npm run build --workspace web",
+    "start": "npm run start --workspace server",
+    "smoke": "node server/test/smoke.mjs"
+  }
+}
