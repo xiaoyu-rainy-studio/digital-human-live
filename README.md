@@ -33,7 +33,7 @@
 
 ## Windows 安装版
 
-在 [Windows installer 工作流](https://github.com/xiaoyu-rainy-studio/digital-human-live/actions/workflows/windows-installer.yml) 打开一次成功的运行，从 **Artifacts** 下载 `DigitalHumanLive-Windows-x64-Setup`，解压并运行其中的安装程序。启动软件后，在菜单「设置 → Vidu API Key」填入自己的密钥并保存。
+在 [GitHub Releases](https://github.com/xiaoyu-rainy-studio/digital-human-live/releases/latest) 的 **Assets** 下载 Windows x64 的 `Setup.exe` 安装文件并运行。启动软件后，在菜单「设置 → Vidu API Key」填入自己的密钥并保存。
 
 桌面版由 Electron 加载 Vue 界面。界面经 IPC 调用应用服务，主进程管理 SQLite、Vidu 信令和 API Key，音视频仍由阿里云 ARTC SDK 处理。桌面程序启动时无需启动 Express 服务。
 
@@ -41,7 +41,7 @@
 
 使用音色克隆时，在桌面 `.env` 设置 `DHL_AUDIO_UPLOAD_URL`，指向可用的参考音频上传接口，例如自部署版的 `https://your-service.example.com/api/upload/audio`。接口应返回 `{"success":true,"data":{"url":"https://…"}}`，让上游能拉取上传后的音频。如上传服务要求 Bearer 口令，配置 `DHL_AUDIO_UPLOAD_TOKEN`。
 
-依赖安装、构建、假上游冒烟测试和安装后的启动测试都在工作流中执行。当前测试包使用 Windows x64，未进行代码签名。
+依赖安装、构建、假上游冒烟测试和安装后的启动测试都在 [Windows installer 工作流](https://github.com/xiaoyu-rainy-studio/digital-human-live/actions/workflows/windows-installer.yml) 中执行。推送与桌面版本一致的 `vX.Y.Z` 标签后，工作流将通过测试的安装包上传到对应的 Release。当前安装包未签名。
 
 ## 自部署快速开始
 

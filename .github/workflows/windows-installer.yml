@@ -6,6 +6,7 @@ on:
     branches: [main]
   push:
     branches: [main, 'codex/**']
+    tags: ['v*']
 
 permissions:
   contents: read
@@ -31,6 +32,12 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             desktop/package-lock.json
+
+      - name: Check the release version
+        if: github.ref_type == 'tag'
+        run: |
+          $version = (Get-Content -LiteralPath desktop/package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw "The tag must match the desktop version v$version" }
 
       - name: Install web and server dependencies
         run: npm ci
@@ -65,3 +72,46 @@ jobs:
           path: desktop/dist/*-Setup.exe
           if-no-files-found: error
           compression-level: 0
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: windows-x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: DigitalHumanLive-Windows-x64-Setup
+          path: installer
+      - name: Publish the tested installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          asset="DigitalHumanLive-${tag#v}-win-x64-Setup.exe"
+          test -s "installer/$asset"
+
+          release_json="$RUNNER_TEMP/release.json"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets > "$release_json"; then
+            if jq -e '.isDraft == false' "$release_json" > /dev/null; then
+              jq -e --arg asset "$asset" 'any(.assets[]; .name == $asset and .size > 0)' "$release_json" > /dev/null
+              exit 0
+            fi
+          else
+            notes="$RUNNER_TEMP/release-notes.md"
+            cat > "$notes" <<'EOF'
+          ## Windows x64 安装版
+
+          下载 Assets 中的 `Setup.exe` 安装文件并运行。打开软件后，在「设置 → Vidu API Key」填写密钥。
+
+          安装包由 GitHub Actions 构建，并已在 Windows runner 上安装和测试。当前安装包未签名。
+          EOF
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+              --title "Digital Human Live $tag" --notes-file "$notes"
+          fi
+
+          gh release upload "$tag" "installer/$asset" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
