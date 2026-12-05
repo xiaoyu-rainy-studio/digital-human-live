@@ -20,6 +20,7 @@ await once(mock, 'listening')
 async function launchInstalledApp() {
   const app = await electron.launch({
     executablePath: process.env.DHL_INSTALLED_EXE,
+    args: ['--use-fake-device-for-media-stream'],
     env: {
       ...process.env,
       LIVE_PROVIDER: 'vidu',
@@ -47,6 +48,15 @@ try {
     const appOrigin = new URL(page.url()).origin
     assert.match(appOrigin, /^http:\/\/127\.0\.0\.1:\d+$/)
     assert.equal((await fetch(`${appOrigin}/api/health`)).status, 403)
+
+    const mediaTracks = await page.evaluate(async () => {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true })
+      const tracks = stream.getTracks()
+      const kinds = tracks.map(track => track.kind).sort()
+      tracks.forEach(track => track.stop())
+      return kinds
+    })
+    assert.deepEqual(mediaTracks, ['audio', 'video'])
 
     const signalClose = await page.evaluate(() => new Promise((resolve, reject) => {
       const ws = new WebSocket(`${location.origin.replace('http:', 'ws:')}/api/live/sessions/missing/signal?ticket=invalid`)

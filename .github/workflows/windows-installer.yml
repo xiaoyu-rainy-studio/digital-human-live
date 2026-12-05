@@ -29,20 +29,8 @@ jobs:
           node-version: '22'
           package-manager-cache: false
 
-      - name: Resolve desktop lockfile
-        run: npm install --prefix desktop --package-lock-only --ignore-scripts
-      - name: Upload desktop lockfile
-        uses: actions/upload-artifact@v7
-        with:
-          name: desktop-lockfile
-          path: desktop/package-lock.json
-          if-no-files-found: error
-
-      - name: Install locked dependencies
-        run: |
-          npm ci
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm ci --prefix desktop
+      - name: Install web and server dependencies
+        run: npm ci
 
       - name: Check server types
         run: npm run typecheck --workspace server
@@ -50,8 +38,12 @@ jobs:
         run: npm run build
       - name: Test the backend with a mock upstream
         run: npm run smoke
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci --workspaces=false
       - name: Build the Electron NSIS installer
-        run: npm run dist:win --prefix desktop
+        working-directory: desktop
+        run: npm run dist:win
 
       - name: Install and test the packaged application
         run: |

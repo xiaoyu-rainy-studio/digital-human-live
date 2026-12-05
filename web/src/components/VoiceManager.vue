@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, ref } from 'vue'
 import type { useLiveSession } from '../composables/useLiveSession'
 import { api } from '../api/client'
 import { prepareVoiceCloneAudio, VOICE_CLONE_MAX_SECONDS, VOICE_CLONE_MIN_SECONDS } from '../utils/media'
@@ -22,10 +22,6 @@ const preparedDuration = ref(0)
 const busy = ref(false)
 const statusText = ref('')
 const errorText = ref('')
-
-onMounted(() => {
-  void live.value.loadVoiceOptions()
-})
 
 function pickFile(event: Event) {
   const input = event.target as HTMLInputElement

@@ -58,11 +58,7 @@ onBeforeUnmount(() => {
 
 async function tryAuthedCall() {
   try {
-    await fetch('/api/live/sessions?limit=1', { headers: { Authorization: `Bearer ${getToken()}` } })
-      .then(async res => {
-        const envelope = await res.json().catch(() => null)
-        if (!res.ok || !envelope?.success) throw new Error(envelope?.message || '鉴权失败')
-      })
+    await api('/api/live/sessions?limit=1')
     return true
   } catch {
     return false
@@ -74,16 +70,12 @@ function handleUnlocked() {
   void live.loadVoiceOptions(true)
 }
 
-function handleLocked() {
-  gateVisible.value = true
-}
-
 function switchTab(next: Tab) {
   tab.value = next
 }
 
-async function refreshProvider() {
-  bootstrap.value = await fetchBootstrap()
+function refreshProvider() {
+  if (bootstrap.value) bootstrap.value.providerConfigured = true
   void live.loadVoiceOptions(true)
 }
 

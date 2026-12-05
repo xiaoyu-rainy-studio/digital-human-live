@@ -342,6 +342,7 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
   let seq = 1
   let callGeneration = 0
   let heartbeatTimer: number | null = null
+  let connInitRetryTimer: number | null = null
   let videoFrameTimer: number | null = null
   let callStartedAt = 0
   const rtc = createAliRtcAdapter(message => pushTranscript('system', message))
@@ -514,7 +515,6 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
       if (!form.voice || form.voice === 'Tina') {
         form.voice = catalog?.defaultVoiceId || form.voice || 'Tina'
       }
-      if (!form.voice && catalog?.defaultVoiceId) form.voice = catalog.defaultVoiceId
     } catch {
       voiceOptions.value = [{ id: 'Tina', name: 'Tina', language: 'zh' }]
     } finally {
@@ -540,14 +540,19 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
   async function connectSignal(activeSession: LiveSession) {
     const ticket = await api<LiveSignalTicket>(`/api/live/sessions/${encodeURIComponent(activeSession.sessionId)}/signal-ticket`, { method: 'POST' })
     await new Promise<void>((resolve, reject) => {
-      ws = new WebSocket(wsUrl(ticket.wsPath))
-      ws.onopen = () => {
+      const signal = new WebSocket(wsUrl(ticket.wsPath))
+      ws = signal
+      signal.onopen = () => {
         wsReady.value = true
         resolve()
       }
-      ws.onerror = () => reject(new Error('信令连接失败，请检查会话状态或网络连通性'))
-      ws.onmessage = event => handleSignal(String(event.data || ''))
-      ws.onclose = () => {
+      signal.onerror = () => reject(new Error('信令连接失败，请检查会话状态或网络连通性'))
+      signal.onmessage = event => {
+        if (signal === ws) handleSignal(String(event.data || ''))
+      }
+      signal.onclose = () => {
+        if (signal !== ws) return
+        clearConnInitRetry()
         wsReady.value = false
         if (state.value !== 'ending' && state.value !== 'ended') pushTranscript('system', '信令连接已断开')
       }
@@ -560,13 +565,22 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
       const ack = data?.payload?.conn_init_ack
       if (ack) {
         if (ack.success) {
+          clearConnInitRetry()
           controlReady.value = true
           state.value = rtcReady.value ? 'ready' : 'joining_rtc'
           pushTranscript('system', '控制链路已就绪')
         } else if (ack.error_code === 'NOT_READY') {
           state.value = rtcReady.value ? 'waiting_ready' : 'joining_rtc'
           pushTranscript('system', '数字人渲染侧准备中，稍后自动重试')
-          window.setTimeout(sendConnInit, 2500)
+          if (connInitRetryTimer == null) {
+            const signal = ws
+            connInitRetryTimer = window.setTimeout(() => {
+              connInitRetryTimer = null
+              if (signal === ws && signal?.readyState === WebSocket.OPEN && inCall.value && state.value !== 'ending') {
+                sendConnInit()
+              }
+            }, 2500)
+          }
         } else {
           throw new Error(ack.error_msg || ack.error_code || '控制链路初始化失败')
         }
@@ -681,11 +695,18 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
   }
 
   function closeSignal() {
+    clearConnInitRetry()
     if (ws) {
       ws.close()
       ws = null
     }
     wsReady.value = false
+  }
+
+  function clearConnInitRetry() {
+    if (connInitRetryTimer == null) return
+    window.clearTimeout(connInitRetryTimer)
+    connInitRetryTimer = null
   }
 
   async function cleanupRtc() {
