@@ -128,7 +128,8 @@ async function launch() {
   environment.DATA_DIR = path.join(userData, 'data')
   environment.VIDU_API_KEY = await readViduKey(keyFile) ?? environment.VIDU_API_KEY
   const usesCustomProvider = environment.LIVE_PROVIDER?.trim().toLowerCase() === 'custom'
-  backend = require('./dist-app/server.cjs').createDesktopBackend(environment)
+  const { DatabaseSync } = require('node:sqlite')
+  backend = require('./dist-app/server.cjs').createDesktopBackend(environment, file => new DatabaseSync(file))
 
   const desktopSession = session.fromPartition('digital-human-live')
   configureSession(desktopSession)

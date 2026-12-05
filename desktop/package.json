@@ -11,7 +11,6 @@
     "dist:win": "node build.mjs && electron-builder --win nsis --x64 --publish never"
   },
   "dependencies": {
-    "better-sqlite3": "13.2.0",
     "ws": "8.22.0"
   },
   "devDependencies": {
@@ -22,7 +21,7 @@
   },
   "build": {
     "appId": "studio.rainy.digitalhumanlive",
-    "asarUnpack": ["**/*.node"],
+    "npmRebuild": false,
     "files": ["main.cjs", "preload.cjs", "settings-preload.cjs", "settings.html", "settings.js", "dist-app/server.cjs"],
     "extraResources": [
       { "from": "../web/dist", "to": "web" },

@@ -1,7 +1,7 @@
 import type { DesktopAction, DesktopSignalEvent } from '../../shared/desktop'
 import { getBootstrap, loadConfig } from './config'
 import { ContactService } from './contact-service'
-import { DEFAULT_USER, getDb } from './db'
+import { DEFAULT_USER, openDatabase, type DB } from './db'
 import { LiveService, isTerminalStatus } from './live-service'
 import { SessionCleanup } from './cleanup'
 import { SignalBridge } from './signal-bridge'
@@ -26,9 +26,9 @@ function limit(value: unknown, fallback: number) {
   return typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : fallback
 }
 
-export function createDesktopBackend(environment: NodeJS.ProcessEnv) {
+export function createDesktopBackend(environment: NodeJS.ProcessEnv, createDatabase: (file: string) => DB) {
   const config = loadConfig({ ...environment, ACCESS_TOKEN: '' })
-  const db = getDb()
+  const db = openDatabase(createDatabase)
   const live = new LiveService(db, new SignalTicketStore(db))
   const contacts = new ContactService(db)
   const signal = new SignalBridge(null, live)
@@ -52,7 +52,7 @@ export function createDesktopBackend(environment: NodeJS.ProcessEnv) {
     const response = await fetch(uploadEndpoint, {
       method: 'POST', headers, body: data, redirect: 'error', signal: AbortSignal.timeout(60_000),
     })
-    const upload = await response.json().catch(() => null)
+    const upload = await response.json().catch(() => null) as { success?: unknown; data?: { url?: unknown } } | null
     const url = upload?.data?.url
     if (!response.ok || !upload?.success || typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
       throw new Error('参考音频上传失败，请检查服务地址与口令')

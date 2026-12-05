@@ -1,19 +1,20 @@
 import fs from 'node:fs'
-import path from 'node:path'
-import Database from 'better-sqlite3'
 import { loadConfig } from './config'
 
-export type DB = Database.Database
+export interface DB {
+  exec(sql: string): unknown
+  prepare(sql: string): {
+    all(...parameters: unknown[]): unknown[]
+    get(...parameters: unknown[]): unknown
+    run(...parameters: unknown[]): { changes: number | bigint }
+  }
+}
 
-let db: DB | null = null
-
-export function getDb(): DB {
-  if (db) return db
+export function openDatabase(create: (file: string) => DB): DB {
   const config = loadConfig()
   fs.mkdirSync(config.uploadsDir, { recursive: true })
-  db = new Database(config.dbFile)
-  db.pragma('journal_mode = WAL')
-  db.pragma('foreign_keys = ON')
+  const db = create(config.dbFile)
+  db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;')
   migrate(db)
   return db
 }

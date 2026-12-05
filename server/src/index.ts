@@ -3,9 +3,10 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import express from 'express'
 import http from 'node:http'
+import Database from 'better-sqlite3'
 import { WebSocketServer } from 'ws'
 import { loadConfig } from './config'
-import { getDb } from './db'
+import { openDatabase } from './db'
 import { requestUser, requireAuth } from './auth'
 import { LiveService } from './live-service'
 import { ContactService } from './contact-service'
@@ -18,7 +19,7 @@ const here = path.dirname(fileURLToPath(import.meta.url))
 
 function main() {
   const config = loadConfig()
-  const db = getDb()
+  const db = openDatabase(file => new Database(file))
 
   const tickets = new SignalTicketStore(db)
   const liveService = new LiveService(db, tickets)
