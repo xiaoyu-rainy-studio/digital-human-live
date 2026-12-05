@@ -1,0 +1,43 @@
+{
+  "name": "digital-human-live-desktop",
+  "productName": "Digital Human Live",
+  "version": "1.0.0",
+  "description": "实时数字人对话 · Digital Human Live",
+  "author": "Rainy Studio",
+  "license": "MIT",
+  "private": true,
+  "main": "main.cjs",
+  "scripts": {
+    "dist:win": "node build.mjs && electron-builder --win nsis --x64 --publish never"
+  },
+  "dependencies": {
+    "better-sqlite3": "13.2.0",
+    "express": "4.22.3",
+    "ws": "8.22.0"
+  },
+  "devDependencies": {
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.28.2",
+    "playwright": "1.65.2"
+  },
+  "build": {
+    "appId": "studio.rainy.digitalhumanlive",
+    "asarUnpack": ["**/*.node"],
+    "files": ["main.cjs", "preload.cjs", "dist-app/server.cjs"],
+    "extraResources": [
+      { "from": "../web/dist", "to": "web" },
+      { "from": "../LICENSE", "to": "LICENSE" }
+    ],
+    "win": {
+      "executableName": "DigitalHumanLive",
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "artifactName": "DigitalHumanLive-${version}-win-${arch}-Setup.exe",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "runAfterFinish": false
+    }
+  }
+}

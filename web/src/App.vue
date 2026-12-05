@@ -27,6 +27,7 @@ const gateVisible = ref(false)
 const tab = ref<Tab>('call')
 const contacts = ref<LiveContact[]>([])
 const historyVersion = ref(0)
+const desktop = Boolean(window.digitalHumanDesktop)
 
 function handleUnauthorized() {
   setToken('')
@@ -79,6 +80,11 @@ function handleLocked() {
 
 function switchTab(next: Tab) {
   tab.value = next
+}
+
+async function refreshProvider() {
+  bootstrap.value = await fetchBootstrap()
+  void live.loadVoiceOptions(true)
 }
 
 function useContactForCall(contact: LiveContact) {
@@ -171,11 +177,13 @@ const stateText: Record<string, string> = {
               :live="live"
               :bootstrap="bootstrap"
               @go-voices="switchTab('voices')"
+              @provider-configured="refreshProvider"
             />
             <VoiceManager
               v-show="tab === 'voices'"
               :live="live"
               :clone-enabled="bootstrap?.cloneEnabled ?? true"
+              :desktop="desktop"
             />
             <ContactsPanel
               v-show="tab === 'contacts'"

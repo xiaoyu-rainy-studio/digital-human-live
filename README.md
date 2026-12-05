@@ -31,7 +31,15 @@
    └─ 阿里云 ARTC 频道（音视频媒体流，点对点，不经过本服务）
 ```
 
-## 快速开始
+## Windows 安装版
+
+在 [Windows installer 工作流](https://github.com/xiaoyu-rainy-studio/digital-human-live/actions/workflows/windows-installer.yml) 打开一次成功的运行，从 **Artifacts** 下载 `DigitalHumanLive-Windows-x64-Setup`，解压并运行其中的 `Setup.exe`。安装包内含 Electron、后端和界面。首次启动时，在「通话」页展开「设置 Vidu API Key」，填入自己的密钥并保存。
+
+桌面版数据保存在 `%APPDATA%\Digital Human Live\data`。已有自部署数据时，退出两个应用后，可将原 `data` 目录复制到该位置。音色克隆接受上游可访问的参考音频公网链接。使用自定义上游或 OpenAI 兼容聊天时，可在启动桌面程序前设定对应的环境变量。
+
+依赖安装、构建、假上游冒烟测试和安装后的启动测试都在工作流中执行。当前测试包使用 Windows x64，未进行代码签名。
+
+## 自部署快速开始
 
 要求：Node.js ≥ 20。
 
@@ -48,7 +56,7 @@ npm run build
 npm start                   # 打开 http://localhost:8787
 ```
 
-> 💡 Windows 收到完整压缩包的用户：双击 `start.bat` 即可（自动装依赖并启动），首次运行会生成 `.env`，填入 Key 后再启动一次。
+> `start.bat` 用于已有 `runtime\node.exe`、`.env`、依赖与前端构建文件的旧版 Windows 压缩包。
 
 端到端自检（内置假上游，不需要真实 Key）：
 

@@ -1,0 +1,72 @@
+name: Windows installer
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, 'codex/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Resolve desktop lockfile
+        run: npm install --prefix desktop --package-lock-only --ignore-scripts
+      - name: Upload desktop lockfile
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-lockfile
+          path: desktop/package-lock.json
+          if-no-files-found: error
+
+      - name: Install locked dependencies
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm ci --prefix desktop
+
+      - name: Check server types
+        run: npm run typecheck --workspace server
+      - name: Build Vue renderer
+        run: npm run build
+      - name: Test the backend with a mock upstream
+        run: npm run smoke
+      - name: Build the Electron NSIS installer
+        run: npm run dist:win --prefix desktop
+
+      - name: Install and test the packaged application
+        run: |
+          $setup = @(Get-ChildItem -LiteralPath desktop/dist -Filter '*-Setup.exe')
+          if ($setup.Count -ne 1) { throw 'Expected one Windows setup executable' }
+          $installDir = Join-Path $env:RUNNER_TEMP 'digital-human-live-install'
+          $installer = Start-Process -FilePath $setup[0].FullName -ArgumentList @('/S', "/D=$installDir") -Wait -PassThru -WindowStyle Hidden
+          if ($installer.ExitCode -ne 0) { throw "Installer exited with code $($installer.ExitCode)" }
+          $env:DHL_INSTALLED_EXE = Join-Path $installDir 'DigitalHumanLive.exe'
+          if (-not (Test-Path -LiteralPath $env:DHL_INSTALLED_EXE)) { throw 'Installed executable missing' }
+          node desktop/test/installed.mjs
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: DigitalHumanLive-Windows-x64-Setup
+          path: desktop/dist/*-Setup.exe
+          if-no-files-found: error
+          compression-level: 0

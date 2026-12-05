@@ -71,13 +71,14 @@ export interface AppConfig {
 
 let cached: AppConfig | null = null
 
-export function loadConfig(): AppConfig {
+export function loadConfig(environment?: NodeJS.ProcessEnv): AppConfig {
   if (cached) return cached
-  loadDotEnv()
-  const dataDir = path.resolve(process.env.DATA_DIR?.trim() || './data')
+  if (!environment) loadDotEnv()
+  const env = environment ?? process.env
+  const dataDir = path.resolve(env.DATA_DIR?.trim() || './data')
   const uploadsDir = path.join(dataDir, 'uploads')
 
-  const providerName = (process.env.LIVE_PROVIDER || 'vidu').trim().toLowerCase() === 'custom'
+  const providerName = (env.LIVE_PROVIDER || 'vidu').trim().toLowerCase() === 'custom'
     ? 'custom' as const
     : 'vidu' as const
 
@@ -85,36 +86,36 @@ export function loadConfig(): AppConfig {
   if (providerName === 'custom') {
     upstream = {
       name: 'custom',
-      baseUrl: trimTrailingSlash(process.env.CUSTOM_LIVE_BASE_URL || ''),
-      wsBaseUrl: trimTrailingSlash(process.env.CUSTOM_LIVE_WS_BASE_URL || ''),
-      apiKey: (process.env.CUSTOM_LIVE_API_KEY || '').trim(),
-      authHeader: (process.env.CUSTOM_LIVE_AUTH_HEADER || 'Authorization').trim(),
-      authPrefix: process.env.CUSTOM_LIVE_AUTH_PREFIX != null ? process.env.CUSTOM_LIVE_AUTH_PREFIX : 'Token ',
+      baseUrl: trimTrailingSlash(env.CUSTOM_LIVE_BASE_URL || ''),
+      wsBaseUrl: trimTrailingSlash(env.CUSTOM_LIVE_WS_BASE_URL || ''),
+      apiKey: (env.CUSTOM_LIVE_API_KEY || '').trim(),
+      authHeader: (env.CUSTOM_LIVE_AUTH_HEADER || 'Authorization').trim(),
+      authPrefix: env.CUSTOM_LIVE_AUTH_PREFIX ?? 'Token ',
     }
   } else {
-    const baseUrl = trimTrailingSlash(process.env.VIDU_BASE_URL || '') || 'https://api.vidu.cn'
+    const baseUrl = trimTrailingSlash(env.VIDU_BASE_URL || '') || 'https://api.vidu.cn'
     upstream = {
       name: 'vidu',
       baseUrl,
-      wsBaseUrl: trimTrailingSlash(process.env.VIDU_WS_BASE_URL || '') || httpToWs(baseUrl, 'wss://api.vidu.cn'),
-      apiKey: (process.env.VIDU_API_KEY || '').trim(),
+      wsBaseUrl: trimTrailingSlash(env.VIDU_WS_BASE_URL || '') || httpToWs(baseUrl, 'wss://api.vidu.cn'),
+      apiKey: (env.VIDU_API_KEY || '').trim(),
       authHeader: 'Authorization',
       authPrefix: 'Token ',
     }
   }
 
   cached = {
-    port: Number.parseInt(process.env.PORT || '8787', 10) || 8787,
+    port: Number.parseInt(env.PORT || '8787', 10) || 8787,
     dataDir,
     uploadsDir,
     dbFile: path.join(dataDir, 'digital-human-live.db'),
-    accessToken: (process.env.ACCESS_TOKEN || '').trim(),
-    publicBaseUrl: trimTrailingSlash(process.env.PUBLIC_BASE_URL || ''),
+    accessToken: (env.ACCESS_TOKEN || '').trim(),
+    publicBaseUrl: trimTrailingSlash(env.PUBLIC_BASE_URL || ''),
     upstream,
     chat: {
-      baseUrl: trimTrailingSlash(process.env.OPENAI_BASE_URL || ''),
-      apiKey: (process.env.OPENAI_API_KEY || '').trim(),
-      model: (process.env.OPENAI_MODEL || '').trim(),
+      baseUrl: trimTrailingSlash(env.OPENAI_BASE_URL || ''),
+      apiKey: (env.OPENAI_API_KEY || '').trim(),
+      model: (env.OPENAI_MODEL || '').trim(),
     },
   }
   return cached
