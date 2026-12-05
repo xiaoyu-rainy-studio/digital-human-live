@@ -12,7 +12,6 @@
   },
   "dependencies": {
     "better-sqlite3": "13.2.0",
-    "express": "4.22.3",
     "ws": "8.22.0"
   },
   "devDependencies": {
@@ -24,7 +23,7 @@
   "build": {
     "appId": "studio.rainy.digitalhumanlive",
     "asarUnpack": ["**/*.node"],
-    "files": ["main.cjs", "preload.cjs", "dist-app/server.cjs"],
+    "files": ["main.cjs", "preload.cjs", "settings-preload.cjs", "settings.html", "settings.js", "dist-app/server.cjs"],
     "extraResources": [
       { "from": "../web/dist", "to": "web" },
       { "from": "../LICENSE", "to": "LICENSE" }

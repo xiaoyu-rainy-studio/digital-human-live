@@ -25,7 +25,7 @@ export class ApiError extends Error {
   }
 }
 
-interface ApiOptions {
+export interface ApiOptions {
   method?: string
   body?: unknown
   rawBody?: Blob | ArrayBuffer
@@ -75,8 +75,4 @@ export interface BootstrapInfo {
   providerConfigured: boolean
   cloneEnabled: boolean
   chatEnabled: boolean
-}
-
-export function fetchBootstrap() {
-  return api<BootstrapInfo>('/api/bootstrap')
 }

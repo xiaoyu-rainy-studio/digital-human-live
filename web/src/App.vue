@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
-import { api, fetchBootstrap, getToken, setToken, type BootstrapInfo } from './api/client'
+import { getToken, setToken, type BootstrapInfo } from './api/client'
+import { liveApi } from './api/live'
 import { useLiveSession } from './composables/useLiveSession'
 import type { LiveContact, LiveSession, LiveTranscriptItem } from './types'
 import TokenGate from './components/TokenGate.vue'
@@ -27,7 +28,7 @@ const gateVisible = ref(false)
 const tab = ref<Tab>('call')
 const contacts = ref<LiveContact[]>([])
 const historyVersion = ref(0)
-const desktop = Boolean(window.digitalHumanDesktop)
+let removeProviderListener: (() => void) | undefined
 
 function handleUnauthorized() {
   setToken('')
@@ -36,8 +37,9 @@ function handleUnauthorized() {
 
 onMounted(async () => {
   window.addEventListener('dhl:unauthorized', handleUnauthorized)
+  removeProviderListener = window.digitalHumanDesktop?.onProviderChanged(() => { void refreshProvider() })
   try {
-    bootstrap.value = await fetchBootstrap()
+    bootstrap.value = await liveApi.bootstrap()
     if (bootstrap.value.authRequired && !getToken()) {
       gateVisible.value = true
       return
@@ -53,12 +55,13 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('dhl:unauthorized', handleUnauthorized)
+  removeProviderListener?.()
   if (historyTimer != null) window.clearTimeout(historyTimer)
 })
 
 async function tryAuthedCall() {
   try {
-    await api('/api/live/sessions?limit=1')
+    await liveApi.listSessions(1)
     return true
   } catch {
     return false
@@ -74,9 +77,13 @@ function switchTab(next: Tab) {
   tab.value = next
 }
 
-function refreshProvider() {
-  if (bootstrap.value) bootstrap.value.providerConfigured = true
-  void live.loadVoiceOptions(true)
+async function refreshProvider() {
+  try {
+    bootstrap.value = await liveApi.bootstrap()
+    void live.loadVoiceOptions(true)
+  } catch (error) {
+    console.warn('读取桌面服务配置失败', error)
+  }
 }
 
 function useContactForCall(contact: LiveContact) {
@@ -95,13 +102,10 @@ async function saveCallHistory(session: LiveSession | null, transcripts: LiveTra
   const dialog = transcripts.filter(item => item.role === 'user' || item.role === 'avatar')
   if (!contactId || dialog.length === 0) return
   try {
-    await api(`/api/live/contacts/${encodeURIComponent(contactId)}/call-history`, {
-      method: 'POST',
-      body: {
-        sessionId: session?.sessionId,
-        callMode: session?.callMode || live.form.callMode,
-        messages: dialog.map(item => ({ id: item.id, role: item.role, content: item.text })),
-      },
+    await liveApi.appendCallHistory(contactId, {
+      sessionId: session?.sessionId,
+      callMode: session?.callMode || live.form.callMode,
+      messages: dialog.map(item => ({ id: item.id, role: item.role, content: item.text })),
     })
   } catch {
     // 通话转写保存失败不打扰用户
@@ -169,13 +173,11 @@ const stateText: Record<string, string> = {
               :live="live"
               :bootstrap="bootstrap"
               @go-voices="switchTab('voices')"
-              @provider-configured="refreshProvider"
             />
             <VoiceManager
               v-show="tab === 'voices'"
               :live="live"
               :clone-enabled="bootstrap?.cloneEnabled ?? true"
-              :desktop="desktop"
             />
             <ContactsPanel
               v-show="tab === 'contacts'"

@@ -9,32 +9,13 @@ const props = defineProps<{
   bootstrap: BootstrapInfo | null
 }>()
 
-const emit = defineEmits<{ (e: 'go-voices' | 'provider-configured'): void }>()
+const emit = defineEmits<{ (e: 'go-voices'): void }>()
 
 const live = computed(() => props.live)
 const form = computed(() => props.live.form)
 const imageError = ref('')
 const imageInput = ref<HTMLInputElement | null>(null)
-const desktop = window.digitalHumanDesktop
-const viduKey = ref('')
-const savingKey = ref(false)
-const keyStatus = ref('')
-
-async function saveKey() {
-  if (!desktop || savingKey.value) return
-  savingKey.value = true
-  keyStatus.value = ''
-  try {
-    await desktop.saveViduKey(viduKey.value)
-    viduKey.value = ''
-    keyStatus.value = '已保存 Vidu API Key'
-    emit('provider-configured')
-  } catch (error) {
-    keyStatus.value = error instanceof Error ? error.message : '保存密钥失败'
-  } finally {
-    savingKey.value = false
-  }
-}
+const desktop = Boolean(window.digitalHumanDesktop)
 
 async function onImageFile(event: Event) {
   const input = event.target as HTMLInputElement
@@ -59,21 +40,15 @@ const canStart = computed(() => Boolean(form.value.persona.trim() && form.value.
 
 <template>
   <div>
-    <details v-if="desktop && bootstrap?.provider === 'vidu'" :open="!bootstrap.providerConfigured" class="notice">
-      <summary>设置 Vidu API Key</summary>
-      <form @submit.prevent="saveKey">
-        <label class="field">
-          <span class="field-label">Vidu API Key</span>
-          <input v-model="viduKey" class="input" type="password" autocomplete="off" maxlength="512" required />
-        </label>
-        <button class="btn small" type="submit" :disabled="savingKey || !viduKey.trim() || live.inCall.value">保存密钥</button>
-        <div v-if="keyStatus" role="status">{{ keyStatus }}</div>
-      </form>
-    </details>
-    <div v-else-if="bootstrap && !bootstrap.providerConfigured" class="notice">
-      上游 API Key 尚未配置：请在服务端 <code>.env</code> 中设置
-      <code>{{ bootstrap.provider === 'vidu' ? 'VIDU_API_KEY' : 'CUSTOM_LIVE_API_KEY' }}</code>
-      后重启服务，否则无法发起通话。
+    <div v-if="bootstrap && !bootstrap.providerConfigured" class="notice">
+      <template v-if="desktop && bootstrap.provider === 'vidu'">
+        上游 API Key 尚未配置，请打开软件菜单「设置 → Vidu API Key」。
+      </template>
+      <template v-else>
+        上游 API Key 尚未配置：请在 <code>.env</code> 中设置
+        <code>{{ bootstrap.provider === 'vidu' ? 'VIDU_API_KEY' : 'CUSTOM_LIVE_API_KEY' }}</code>
+        后重启应用，否则无法发起通话。
+      </template>
     </div>
 
     <div class="field">

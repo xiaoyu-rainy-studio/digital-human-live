@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Vidu API Key</title>
+    <style>
+      body { color-scheme: dark; margin: 28px; background: #111822; color: #eef1f6; font: 15px system-ui, sans-serif; }
+      label, input { display: block; }
+      input { box-sizing: border-box; width: 100%; margin: 12px 0 16px; padding: 8px; font: inherit; }
+      button { padding: 6px 14px; font: inherit; }
+      output { display: block; margin-top: 10px; }
+    </style>
+    <script defer src="/settings.js"></script>
+  </head>
+  <body>
+    <form>
+      <label for="vidu-key">Vidu API Key</label>
+      <input id="vidu-key" type="password" autocomplete="off" maxlength="512" required autofocus />
+      <button type="submit">保存</button>
+      <output role="status"></output>
+    </form>
+  </body>
+</html>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { api } from '../api/client'
+import { liveApi } from '../api/live'
 import type { LiveSession } from '../types'
 
 const props = defineProps<{ version: number }>()
@@ -18,7 +18,7 @@ watch(version, () => void refresh())
 async function refresh() {
   loading.value = true
   try {
-    sessions.value = await api<LiveSession[]>('/api/live/sessions?limit=30')
+    sessions.value = await liveApi.listSessions(30)
   } catch {
     // 静默失败，保留旧列表
   } finally {

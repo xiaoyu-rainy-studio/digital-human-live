@@ -38,6 +38,15 @@ jobs:
         run: npm run build
       - name: Test the backend with a mock upstream
         run: npm run smoke
+      - name: Resolve desktop lockfile
+        working-directory: desktop
+        run: npm install --package-lock-only --ignore-scripts --workspaces=false
+      - name: Upload desktop lockfile
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-lockfile
+          path: desktop/package-lock.json
+          if-no-files-found: error
       - name: Install desktop dependencies
         working-directory: desktop
         run: npm ci --workspaces=false

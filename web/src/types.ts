@@ -1,8 +1,10 @@
+import type { DesktopBridge } from '../../shared/desktop'
+
 export type LiveCallMode = 'audio' | 'video'
 
 declare global {
   interface Window {
-    digitalHumanDesktop?: { saveViduKey(key: string): Promise<void> }
+    digitalHumanDesktop?: DesktopBridge
   }
 }
 

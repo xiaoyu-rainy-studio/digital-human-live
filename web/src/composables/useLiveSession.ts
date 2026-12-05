@@ -1,13 +1,12 @@
 import { computed, onBeforeUnmount, reactive, ref } from 'vue'
-import { api, wsUrl } from '../api/client'
+import { liveApi } from '../api/live'
+import { connectLiveSignal, type SignalConnection } from '../api/signal'
 import type {
   LiveCallMode,
   LiveCreateSessionInput,
   LiveRtcInfo,
   LiveSession,
-  LiveSignalTicket,
   LiveTranscriptItem,
-  LiveVoiceCatalog,
   LiveVoiceOption,
 } from '../types'
 
@@ -83,7 +82,6 @@ function decodeRtcTokenPayload(token?: string) {
     return null
   }
 }
-
 function textOf(value: unknown) {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined
 }
@@ -117,6 +115,7 @@ function buildLegacyAliRtcAuthInfo(rtc: LiveRtcInfo) {
 
 function isLocalDebugHost() {
   if (typeof window === 'undefined') return false
+  if (window.digitalHumanDesktop) return true
   const host = window.location.hostname
   if (['localhost', '127.0.0.1', '::1'].includes(host)) return true
   if (/^10\./.test(host)) return true
@@ -338,7 +337,7 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
     contactId: '',
   })
 
-  let ws: WebSocket | null = null
+  let ws: SignalConnection | null = null
   let seq = 1
   let callGeneration = 0
   let heartbeatTimer: number | null = null
@@ -369,10 +368,7 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
   function startHeartbeat(sessionId: string) {
     stopHeartbeat()
     heartbeatTimer = window.setInterval(() => {
-      void api(`/api/live/sessions/${sessionId}/heartbeat`, {
-        method: 'POST',
-        body: { networkType: (navigator as any)?.connection?.effectiveType || '' },
-      }).catch(() => undefined)
+      void liveApi.heartbeat(sessionId, (navigator as any)?.connection?.effectiveType || '').catch(() => undefined)
     }, HEARTBEAT_INTERVAL_MS)
   }
 
@@ -394,7 +390,7 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
   }
 
   async function requestRemoteHangup(currentSession: LiveSession, reason: string) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (!window.digitalHumanDesktop && ws?.open) {
       try {
         sendRaw({
           type: 5,
@@ -406,7 +402,7 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
         // 信令不可用时继续走 HTTP 挂断
       }
     }
-    return hangupSessionRequest(currentSession.sessionId, reason)
+    return liveApi.hangup(currentSession.sessionId, reason)
   }
 
   async function start(remoteVideo?: HTMLVideoElement | null, localVideo?: HTMLVideoElement | null) {
@@ -430,19 +426,16 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
     callStartedAt = Date.now()
     state.value = 'creating'
     try {
-      const created = await api<LiveSession>('/api/live/sessions', {
-        method: 'POST',
-        body: {
-          ...form,
-          contactId: form.contactId || undefined,
-          knowledgeText: (form.knowledgeText || '').trim() || undefined,
-          knowledgeTitle: (form.knowledgeTitle || '').trim() || undefined,
-          greetingInstruction: (form.greetingInstruction || '').trim() || undefined,
-        },
+      const created = await liveApi.createSession({
+        ...form,
+        contactId: form.contactId || undefined,
+        knowledgeText: (form.knowledgeText || '').trim() || undefined,
+        knowledgeTitle: (form.knowledgeTitle || '').trim() || undefined,
+        greetingInstruction: (form.greetingInstruction || '').trim() || undefined,
       })
       session.value = created
       if (generation !== callGeneration) {
-        await hangupSessionRequest(created.sessionId, 'user_end').catch(() => undefined)
+        await liveApi.hangup(created.sessionId, 'user_end').catch(() => undefined)
         await teardownLocalCall()
         state.value = 'ended'
         return
@@ -452,7 +445,7 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
       state.value = 'connecting_signal'
       await connectSignal(created)
       if (generation !== callGeneration) {
-        await hangupSessionRequest(created.sessionId, 'user_end').catch(() => undefined)
+        await liveApi.hangup(created.sessionId, 'user_end').catch(() => undefined)
         await teardownLocalCall()
         state.value = 'ended'
         return
@@ -471,7 +464,7 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
         if (rtcJoinTimer !== undefined) window.clearTimeout(rtcJoinTimer)
       }
       if (generation !== callGeneration) {
-        await hangupSessionRequest(created.sessionId, 'user_end').catch(() => undefined)
+        await liveApi.hangup(created.sessionId, 'user_end').catch(() => undefined)
         await teardownLocalCall()
         state.value = 'ended'
         return
@@ -496,7 +489,7 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
       errorText.value = describeRtcError(error, '启动实时数字人失败')
       pushTranscript('system', errorText.value)
       if (session.value) {
-        await hangupSessionRequest(session.value.sessionId, 'client_start_failed').catch(() => undefined)
+        await liveApi.hangup(session.value.sessionId, 'client_start_failed').catch(() => undefined)
       }
       closeSignal()
       await cleanupRtc()
@@ -508,7 +501,7 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
       return voiceOptions.value
     }
     try {
-      const catalog = await api<LiveVoiceCatalog>('/api/live/voices')
+      const catalog = await liveApi.listVoices()
       voiceOptions.value = Array.isArray(catalog?.voices) && catalog.voices.length
         ? catalog.voices
         : [{ id: 'Tina', name: 'Tina', language: 'zh' }]
@@ -524,7 +517,7 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
   }
 
   async function cloneVoice(input: { audioUrl: string; voice: string; text?: string }) {
-    const created = await api<Record<string, unknown>>('/api/live/voices/clone', { method: 'POST', body: input })
+    const created = await liveApi.cloneVoice(input)
     voiceCatalogReady.value = false
     await loadVoiceOptions(true)
     const voiceId = input.voice.trim()
@@ -538,25 +531,20 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
   }
 
   async function connectSignal(activeSession: LiveSession) {
-    const ticket = await api<LiveSignalTicket>(`/api/live/sessions/${encodeURIComponent(activeSession.sessionId)}/signal-ticket`, { method: 'POST' })
-    await new Promise<void>((resolve, reject) => {
-      const signal = new WebSocket(wsUrl(ticket.wsPath))
-      ws = signal
-      signal.onopen = () => {
-        wsReady.value = true
-        resolve()
-      }
-      signal.onerror = () => reject(new Error('信令连接失败，请检查会话状态或网络连通性'))
-      signal.onmessage = event => {
-        if (signal === ws) handleSignal(String(event.data || ''))
-      }
-      signal.onclose = () => {
+    const signal = connectLiveSignal(activeSession.sessionId, {
+      onMessage(raw) {
+        if (signal === ws) handleSignal(raw)
+      },
+      onClose() {
         if (signal !== ws) return
         clearConnInitRetry()
         wsReady.value = false
         if (state.value !== 'ending' && state.value !== 'ended') pushTranscript('system', '信令连接已断开')
-      }
+      },
     })
+    ws = signal
+    await signal.ready
+    if (signal === ws) wsReady.value = signal.open
   }
 
   function handleSignal(raw: string) {
@@ -576,7 +564,7 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
             const signal = ws
             connInitRetryTimer = window.setTimeout(() => {
               connInitRetryTimer = null
-              if (signal === ws && signal?.readyState === WebSocket.OPEN && inCall.value && state.value !== 'ending') {
+              if (signal === ws && signal?.open && inCall.value && state.value !== 'ending') {
                 sendConnInit()
               }
             }, 2500)
@@ -656,11 +644,11 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
 
   async function refreshSession(sync = false) {
     if (!session.value) return
-    session.value = await api<LiveSession>(`/api/live/sessions/${encodeURIComponent(session.value.sessionId)}${sync ? '?sync=true' : ''}`)
+    session.value = await liveApi.getSession(session.value.sessionId, sync)
   }
 
   function sendRaw(payload: unknown) {
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
+    if (!ws?.open) {
       throw new Error('信令连接未就绪')
     }
     ws.send(JSON.stringify(payload))
@@ -748,11 +736,4 @@ export function useLiveSession(options: UseLiveSessionOptions = {}) {
     setMicEnabled,
     setCameraEnabled,
   }
-}
-
-async function hangupSessionRequest(sessionId: string, reason: string) {
-  return api<LiveSession>(`/api/live/sessions/${encodeURIComponent(sessionId)}/hangup`, {
-    method: 'POST',
-    body: { reason },
-  })
 }

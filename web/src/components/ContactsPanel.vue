@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import type { useLiveSession } from '../composables/useLiveSession'
-import { api } from '../api/client'
+import { liveApi } from '../api/live'
 import { compressAvatarImage } from '../utils/media'
 import type { LiveContact, LiveContactMessage, LiveCreateContactInput } from '../types'
 
@@ -49,7 +49,7 @@ onMounted(() => void refresh())
 async function refresh() {
   loading.value = true
   try {
-    list.value = await api<LiveContact[]>('/api/live/contacts')
+    list.value = await liveApi.listContacts()
     emit('contacts-changed', list.value)
   } catch {
     // 列表失败静默，面板内提示空态
@@ -87,9 +87,9 @@ async function saveEditor() {
   const body = { ...editorForm.value }
   try {
     if (editingId.value) {
-      await api(`/api/live/contacts/${encodeURIComponent(editingId.value)}`, { method: 'PUT', body })
+      await liveApi.updateContact(editingId.value, body)
     } else {
-      await api('/api/live/contacts', { method: 'POST', body })
+      await liveApi.createContact(body)
     }
     editorVisible.value = false
     await refresh()
@@ -101,7 +101,7 @@ async function saveEditor() {
 async function removeContact(contact: LiveContact) {
   if (!window.confirm(`确定删除联系人「${contact.name}」？聊天记录将一并删除。`)) return
   try {
-    await api(`/api/live/contacts/${encodeURIComponent(contact.id)}`, { method: 'DELETE' })
+    await liveApi.deleteContact(contact.id)
     if (chatContact.value?.id === contact.id) chatContact.value = null
     await refresh()
   } catch (error: any) {
@@ -125,7 +125,7 @@ async function openChat(contact: LiveContact) {
   chatContact.value = contact
   chatDraft.value = ''
   try {
-    chatMessages.value = await api<LiveContactMessage[]>(`/api/live/contacts/${encodeURIComponent(contact.id)}/messages?limit=60`)
+    chatMessages.value = await liveApi.listMessages(contact.id, 60)
   } catch (error: any) {
     chatMessages.value = []
     alert(error?.message || '聊天记录加载失败')
@@ -138,10 +138,7 @@ async function sendChat() {
   if (!contact || !content || chatBusy.value) return
   chatBusy.value = true
   try {
-    const result = await api<{ userMessage: LiveContactMessage; assistantMessage: LiveContactMessage }>(
-      `/api/live/contacts/${encodeURIComponent(contact.id)}/messages`,
-      { method: 'POST', body: { content } },
-    )
+    const result = await liveApi.sendMessage(contact.id, content)
     chatMessages.value.push(result.userMessage, result.assistantMessage)
     chatDraft.value = ''
     await refresh()

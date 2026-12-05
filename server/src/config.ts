@@ -125,3 +125,14 @@ export function loadConfig(environment?: NodeJS.ProcessEnv): AppConfig {
 export function upstreamLabel(cfg: UpstreamConfig) {
   return cfg.name === 'vidu' ? 'Vidu' : '上游服务'
 }
+
+export function getBootstrap(config = loadConfig()) {
+  return {
+    authRequired: Boolean(config.accessToken),
+    provider: config.upstream.name,
+    providerLabel: config.upstream.name === 'vidu' ? 'Vidu S1 Live API' : '自定义上游',
+    providerConfigured: Boolean(config.upstream.apiKey && config.upstream.baseUrl),
+    cloneEnabled: Boolean(config.publicBaseUrl),
+    chatEnabled: Boolean(config.chat.baseUrl && config.chat.apiKey),
+  }
+}

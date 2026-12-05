@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { Router, json, raw } from 'express'
-import { loadConfig } from './config'
+import { getBootstrap, loadConfig } from './config'
 import { ContactService } from './contact-service'
 import { LiveService, ValidationError } from './live-service'
 import type { SignalBridge } from './signal-bridge'
@@ -32,18 +32,7 @@ export function buildRoutes(liveService: LiveService, contactService: ContactSer
   })
 
   router.get('/api/bootstrap', (_req, res) => {
-    const config = loadConfig()
-    res.json({
-      success: true,
-      data: {
-        authRequired: Boolean(config.accessToken),
-        provider: config.upstream.name,
-        providerLabel: config.upstream.name === 'vidu' ? 'Vidu S1 Live API' : '自定义上游',
-        providerConfigured: Boolean(config.upstream.apiKey && config.upstream.baseUrl),
-        cloneEnabled: Boolean(config.publicBaseUrl),
-        chatEnabled: Boolean(config.chat.baseUrl && config.chat.apiKey),
-      },
-    })
+    res.json({ success: true, data: getBootstrap() })
   })
 
   // ---- 音色克隆参考音频上传（Vidu 要求公网可拉取的 URL）----

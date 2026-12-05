@@ -18,11 +18,23 @@ interface Bridge {
   sessionId: string
   userId: string
   liveId: string
-  client: WebSocket
   upstream: WebSocket | null
   /** 上游尚未连上期间到达的客户端信令帧（顺序补发） */
   pending: string[]
   nextServerSeq: number
+}
+
+export interface SignalPeer {
+  send(payload: string): void
+  close(code: number, reason: string): void
+  onMessage(listener: (payload: string) => void): void
+  onClose(listener: () => void): void
+}
+
+interface SignalSession {
+  sessionId: string
+  userId: string
+  liveId: string
 }
 
 /**
@@ -35,18 +47,20 @@ export class SignalBridge {
   private bridges = new Map<string, Bridge>()
 
   constructor(
-    private wss: WebSocketServer,
+    private wss: WebSocketServer | null,
     private service: LiveService,
   ) {
-    wss.on('connection', (client, request) => {
+    wss?.on('connection', (client, request) => {
       void this.onConnection(client, request)
     })
   }
 
   /** 挂到 HTTP server 的 upgrade 事件上，只放行信令路径 */
   handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer) {
-    this.wss.handleUpgrade(request, socket, head, client => {
-      this.wss.emit('connection', client, request)
+    const wss = this.wss
+    if (!wss) return socket.destroy()
+    wss.handleUpgrade(request, socket, head, client => {
+      wss.emit('connection', client, request)
     })
   }
 
@@ -56,7 +70,7 @@ export class SignalBridge {
     return /^\/api\/live\/sessions\/[^/]+\/signal$/.test(pathname)
   }
 
-  private async onConnection(client: WebSocket, request: IncomingMessage) {
+  private onConnection(client: WebSocket, request: IncomingMessage) {
     const url = new URL(request.url || '/', 'http://localhost')
     const sessionId = url.pathname.split('/')[4] || ''
     const ticket = url.searchParams.get('ticket')
@@ -66,45 +80,61 @@ export class SignalBridge {
       client.close(1003, 'invalid ticket')
       return
     }
+    client.on('error', error => {
+      this.service.markSignalState(sessionId, signalTicket.userId, 'signal_error', error.message)
+    })
+    void this.connect(signalTicket, {
+      send: payload => { if (client.readyState === WebSocket.OPEN) client.send(payload) },
+      close: (code, reason) => client.close(code, reason),
+      onMessage: listener => client.on('message', data => listener(data.toString())),
+      onClose: listener => client.on('close', listener),
+    })
+  }
 
+  async connect(session: SignalSession, peer: SignalPeer) {
+    const { sessionId, userId, liveId } = session
     const connId = `dhl-${sessionId}`
     const bridge: Bridge = {
       sessionId,
-      userId: signalTicket.userId,
-      liveId: signalTicket.liveId,
-      client,
+      userId,
+      liveId,
       upstream: null,
       pending: [],
       nextServerSeq: 1000,
     }
+    let disconnected = false
+    const forget = () => {
+      if (this.bridges.get(sessionId) === bridge) this.bridges.delete(sessionId)
+    }
 
-    client.on('message', data => {
+    peer.onMessage(payload => {
       if (bridge.upstream && bridge.upstream.readyState === WebSocket.OPEN) {
-        const payload = data.toString()
         this.service.recordEvent(sessionId, bridge.userId, 'client', 'signal', payload)
         bridge.upstream.send(payload)
         return
       }
       // 上游还在连接中：缓冲（conn_init 往往是连上后立刻发出的第一帧）
       if (bridge.pending.length >= 200) {
-        client.close(1011, 'upstream not ready')
+        peer.close(1011, 'upstream not ready')
         return
       }
-      bridge.pending.push(data.toString())
+      bridge.pending.push(payload)
     })
-    client.on('close', () => {
-      this.bridges.delete(sessionId)
-      if (bridge.upstream && bridge.upstream.readyState <= WebSocket.OPEN) {
+    peer.onClose(() => {
+      disconnected = true
+      forget()
+      if (bridge.upstream?.readyState === WebSocket.OPEN) {
         bridge.upstream.close(1000, 'client closed')
       }
       this.service.recordEvent(sessionId, bridge.userId, 'system', 'signal_closed', {})
     })
-    client.on('error', error => {
-      this.service.markSignalState(sessionId, bridge.userId, 'signal_error', error.message)
-    })
 
     try {
-      const upstream = await this.connectUpstream(this.service.buildUpstreamWsUrl(signalTicket.liveId, connId))
+      const upstream = await this.connectUpstream(this.service.buildUpstreamWsUrl(liveId, connId), () => disconnected)
+      if (disconnected) {
+        upstream.close(1000, 'client closed')
+        return
+      }
       bridge.upstream = upstream
       this.bridges.set(sessionId, bridge)
 
@@ -116,7 +146,7 @@ export class SignalBridge {
 
       upstream.on('message', data => {
         const payload = data.toString()
-        if (client.readyState === WebSocket.OPEN) client.send(payload)
+        peer.send(payload)
         this.service.recordEvent(sessionId, bridge.userId, 'upstream', 'signal', payload)
       })
       upstream.on('close', (code, reason) => {
@@ -124,12 +154,8 @@ export class SignalBridge {
           code,
           reason: reason ? reason.toString() : '',
         })
-        this.bridges.delete(sessionId)
-        if (client.readyState === WebSocket.OPEN) {
-          client.close(browserCloseCode(code), 'upstream closed')
-        } else if (client.readyState === WebSocket.CONNECTING) {
-          client.terminate()
-        }
+        forget()
+        peer.close(browserCloseCode(code), 'upstream closed')
       })
       upstream.on('error', error => {
         this.service.markSignalState(sessionId, bridge.userId, 'signal_error', error.message)
@@ -141,16 +167,18 @@ export class SignalBridge {
       this.service.markSignalState(sessionId, bridge.userId, 'signal_connected', null)
       this.service.recordEvent(sessionId, bridge.userId, 'system', 'signal_connected', { connId })
     } catch (error) {
+      if (disconnected) return
       const message = error instanceof Error ? error.message : String(error)
       this.service.markSignalState(sessionId, bridge.userId, 'signal_error', message)
       this.service.recordEvent(sessionId, bridge.userId, 'system', 'signal_connect_failed', { connId, message })
-      client.close(1011, 'upstream connect failed')
+      peer.close(1011, 'upstream connect failed')
     }
   }
 
-  private async connectUpstream(url: string): Promise<WebSocket> {
+  private async connectUpstream(url: string, cancelled: () => boolean): Promise<WebSocket> {
     let lastError: unknown = null
     for (let attempt = 1; attempt <= UPSTREAM_CONNECT_ATTEMPTS; attempt += 1) {
+      if (cancelled()) break
       try {
         return await new Promise<WebSocket>((resolve, reject) => {
           const upstream = new WebSocket(url, {
@@ -163,7 +191,7 @@ export class SignalBridge {
         })
       } catch (error) {
         lastError = error
-        if (attempt >= UPSTREAM_CONNECT_ATTEMPTS) break
+        if (cancelled() || attempt >= UPSTREAM_CONNECT_ATTEMPTS) break
         console.warn(
           `[live] 信令上游连接失败 (${attempt}/${UPSTREAM_CONNECT_ATTEMPTS}): ${errorMessage(error)}，重试中`,
         )
