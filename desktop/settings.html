@@ -5,18 +5,22 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Vidu API Key</title>
     <style>
-      body { color-scheme: dark; margin: 28px; background: #111822; color: #eef1f6; font: 15px system-ui, sans-serif; }
+      body { color-scheme: dark; margin: 24px; background: #131a22; color: #e8eef4; font: 15px/1.5 system-ui, sans-serif; }
       label, input { display: block; }
-      input { box-sizing: border-box; width: 100%; margin: 12px 0 16px; padding: 8px; font: inherit; }
-      button { padding: 6px 14px; font: inherit; }
-      output { display: block; margin-top: 10px; }
+      input { box-sizing: border-box; width: 100%; margin-top: 8px; padding: 8px; font: inherit; border: 1px solid #455563; border-radius: 6px; background: #10161d; }
+      input:focus { outline: 2px solid #2dd4bf; outline-offset: -1px; }
+      p { font-size: 13px; color: #a2b4c4; margin: 6px 0 16px; }
+      button { padding: 6px 18px; font: inherit; border: 0; border-radius: 6px; background: #2dd4bf; color: #04211c; cursor: pointer; }
+      button:disabled { opacity: 0.6; cursor: wait; }
+      output { display: block; margin-top: 8px; font-size: 13px; color: #f87171; }
     </style>
     <script defer src="/settings.js"></script>
   </head>
   <body>
     <form>
       <label for="vidu-key">Vidu API Key</label>
-      <input id="vidu-key" type="password" autocomplete="off" maxlength="512" required autofocus />
+      <input id="vidu-key" type="password" autocomplete="off" aria-describedby="key-hint" required autofocus />
+      <p id="key-hint">密钥会加密保存在本机，保存后无需重启应用。</p>
       <button type="submit">保存</button>
       <output role="status"></output>
     </form>

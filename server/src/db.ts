@@ -114,6 +114,7 @@ function migrate(db: DB) {
       ON contact_messages (contact_id, source_event_id)
       WHERE source_event_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_contact_messages_contact_created ON contact_messages (contact_id, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_contact_messages_session ON contact_messages (session_id) WHERE session_id IS NOT NULL;
 
     CREATE TABLE IF NOT EXISTS custom_voices (
       voice_id TEXT PRIMARY KEY,

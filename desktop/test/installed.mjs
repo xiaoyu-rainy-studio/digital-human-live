@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import http from 'node:http'
 import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'
@@ -8,6 +9,9 @@ import { WebSocketServer } from 'ws'
 
 const testKey = 'vda_ci_mock_only'
 const liveId = 'desktop-mock-live'
+const exitText = `退出前的消息 ${randomUUID()}`
+const exitReply = `已收到：${exitText}`
+let createdCalls = 0
 let hangups = 0
 let uploadedBytes = 0
 
@@ -28,6 +32,7 @@ const mock = http.createServer(async (request, response) => {
   if (headers.authorization === `Token ${testKey}`) {
     if (url === '/live/v1/voices') return json(response, { voices: [{ voice: 'DesktopSmokeVoice', language: 'zh' }] })
     if (url === '/live/v1/lives' && method === 'POST') {
+      createdCalls++
       request.resume()
       return json(response, {
         live: { id: liveId, status: 'created' },
@@ -53,12 +58,30 @@ mockSignal.on('connection', (socket, request) => {
     const frame = JSON.parse(raw.toString())
     if (frame.type === 1) socket.send(JSON.stringify({ type: 2, payload: { conn_init_ack: { success: true } } }))
     if (frame.type === 5) hangups += 1
-    if (frame.type === 99) socket.send(JSON.stringify({ type: 98, payload: { text: '桌面信令已收到', role: 'avatar' } }))
+    if (frame.type === 99) {
+      const sent = frame.payload.text_msg.content
+      const text = sent === '信令测试' ? '桌面信令已收到' : `已收到：${sent}`
+      socket.send(JSON.stringify({ type: 98, payload: { text, role: 'avatar' } }))
+    }
   })
 })
 mock.listen(0, '127.0.0.1')
 await once(mock, 'listening')
 const mockUrl = `http://127.0.0.1:${mock.address().port}`
+
+function installMockRtc(page) {
+  return page.evaluate(() => {
+    window.rtcLeaves = 0
+    window.AliRtcEngine = {
+      createClient: () => ({ joinChannel() {}, leaveChannel() { window.rtcLeaves++ }, publishLocalAudioStream() {} }),
+    }
+  })
+}
+
+async function openLatestHistory(page) {
+  await page.getByRole('button', { name: '历史', exact: true }).click()
+  await page.locator('.history-row').first().click()
+}
 
 async function launchInstalledApp() {
   const app = await electron.launch({
@@ -107,12 +130,15 @@ try {
     })
     assert.deepEqual(mediaTracks, ['audio', 'video'])
 
+    const configured = await page.evaluate(async () => (await window.digitalHumanDesktop.invoke('bootstrap', [])).providerConfigured)
     const settingsReady = app.waitForEvent('window', { timeout: 10_000 })
-    await app.evaluate(({ Menu }) => Menu.getApplicationMenu().getMenuItemById('settings-vidu').click())
+    if (!configured) await page.getByRole('button', { name: '配置 Vidu API Key' }).click()
+    else await app.evaluate(({ Menu }) => Menu.getApplicationMenu().getMenuItemById('settings-vidu').click())
     const settings = await settingsReady
     await settings.getByLabel('Vidu API Key', { exact: true }).fill(testKey)
     await settings.getByRole('button', { name: '保存' }).click()
     await page.locator('select option').filter({ hasText: 'DesktopSmokeVoice' }).first().waitFor({ state: 'attached' })
+    await page.getByRole('button', { name: '配置 Vidu API Key' }).waitFor({ state: 'hidden' })
     const userData = await app.evaluate(({ app }) => app.getPath('userData'))
     const encrypted = await readFile(path.join(userData, 'vidu-key.bin'))
     assert.ok(encrypted.length > 0 && !encrypted.includes(Buffer.from(testKey)))
@@ -120,28 +146,31 @@ try {
     const features = await page.evaluate(async () => {
       const api = window.digitalHumanDesktop
       const upload = await api.invoke('uploadAudio', [new Uint8Array([1, 2, 3, 4]).buffer, 'audio/wav'])
-      const cloned = await api.invoke('cloneVoice', [{ audioUrl: upload.url, voice: 'DesktopClonedVoice' }])
+      const voice = 'Desktop_' + crypto.randomUUID().replaceAll('-', '')
+      const cloned = await api.invoke('cloneVoice', [{ audioUrl: upload.url, voice }])
       const contact = await api.invoke('createContact', [{ name: 'Desktop Smoke Contact' }])
       const messages = await api.invoke('sendMessage', [contact.id, '你好'])
-      return { contactId: contact.id, voiceId: cloned.voiceId, response: messages.assistantMessage.content }
+      return { contactId: contact.id, voice, voiceId: cloned.voiceId, response: messages.assistantMessage.content }
     })
     contactId = features.contactId
     assert.ok(contactId)
-    assert.equal(features.voiceId, 'DesktopClonedVoice')
+    assert.equal(features.voiceId, features.voice)
     assert.equal(features.response, '桌面端聊天测试')
     assert.equal(uploadedBytes, 4)
 
     const rendererNetwork = []
     page.on('request', request => { if (/^https?:/.test(request.url())) rendererNetwork.push(request.url()) })
     page.on('websocket', socket => rendererNetwork.push(socket.url()))
-    await page.evaluate(() => {
-      window.AliRtcEngine = {
-        createClient: () => ({ joinChannel() {}, leaveChannel() {}, publishLocalAudioStream() {} }),
-      }
-    })
+    await installMockRtc(page)
+    assert.equal(await page.getByTitle('发起通话').isDisabled(), true)
     await page.getByPlaceholder('上传图片，或直接粘贴公网图片地址 https://…').fill(
       'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9tkAAAAASUVORK5CYII=',
     )
+    await page.getByRole('button', { name: '保存为联系人' }).click()
+    const editor = page.getByRole('dialog', { name: '保存为联系人' })
+    await editor.getByLabel('姓名').fill('桌面通话联系人')
+    await editor.getByRole('button', { name: '保存并关联' }).click()
+    await page.getByRole('button', { name: '解除关联' }).waitFor()
     await page.getByTitle('发起通话').click()
     await page.locator('.status-pill[data-state="ready"]').waitFor()
     await page.getByPlaceholder('向数字人发送文字（由数字人念出）').fill('信令测试')
@@ -150,6 +179,33 @@ try {
     await page.getByTitle('挂断').click()
     await page.locator('.status-pill[data-state="ended"]').waitFor()
     assert.equal(hangups, 1)
+    assert.equal(await page.evaluate(() => window.rtcLeaves), 1)
+    await page.waitForFunction(async () => {
+      const api = window.digitalHumanDesktop
+      const [call] = await api.invoke('listSessions', [1])
+      if (!call?.contactId) return false
+      const messages = await api.invoke('listMessages', [call.contactId, 10])
+      return messages.some(item => item.content === '桌面信令已收到')
+    })
+
+    // 从另一个入口重拨，模拟对方挂断。只退出本轮 RTC，不回发第二次挂断。
+    const secondConnection = once(mockSignal, 'connection')
+    await page.getByRole('button', { name: '发起实时通话' }).click()
+    await page.locator('.status-pill[data-state="ready"]').waitFor()
+    const [socket] = await secondConnection
+    socket.send(JSON.stringify({ type: 6, payload: { hangup: { hangup_reason: 'remote_end' } } }))
+    await page.locator('.status-pill[data-state="ended"]').waitFor()
+    assert.equal(await page.evaluate(() => window.rtcLeaves), 2)
+    assert.equal(hangups, 1)
+
+    // 第三通看到双方文字后直接退出，不点挂断、不等待额外的保存请求。
+    await page.getByTitle('发起通话').click()
+    await page.locator('.status-pill[data-state="ready"]').waitFor()
+    await page.getByPlaceholder('向数字人发送文字（由数字人念出）').fill(exitText)
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    const log = page.getByRole('log', { name: '实时转写与通话状态' })
+    await log.getByText(exitText, { exact: true }).waitFor()
+    await log.getByText(exitReply, { exact: true }).waitFor()
     assert.deepEqual(rendererNetwork, [])
   } finally {
     await first.app.close()
@@ -161,10 +217,101 @@ try {
       const api = window.digitalHumanDesktop
       const bootstrap = await api.invoke('bootstrap', [])
       const contact = await api.invoke('getContact', [id])
-      const history = await api.invoke('listSessions', [10])
-      return { configured: bootstrap.providerConfigured, contact: contact.name, ended: history[0]?.status }
+      // 第三通的上游状态可能待同步，原有的结束状态和计费断言仍核对前两通。
+      const [interrupted, , original] = await api.invoke('listSessions', [3])
+      const { sessionId, contactId } = interrupted
+      const dialogue = await api.invoke('listMessages', [contactId, 50, { sessionId }])
+      const messages = await api.invoke('listMessages', [contactId, 50])
+      const history = await api.invoke('listSessions', [1, true, sessionId])
+      const earlier = await api.invoke('listSessions', [1, true, history[0].sessionId])
+      const latest = await api.invoke('listMessages', [id, 1])
+      const prior = await api.invoke('listMessages', [id, 1, latest[0].id])
+      return { configured: bootstrap.providerConfigured, contact: contact.name, ended: history[0]?.status,
+        confirmed: history[0]?.billingConfirmed, previous: earlier[0]?.status, question: prior[0]?.content,
+        sameContact: contactId === original.contactId,
+        dialogue: dialogue.map(item => [item.role, item.content]),
+        summaries: messages.filter(item => item.id === `call-summary:${sessionId}`).map(item => item.role) }
     }, contactId)
-    assert.deepEqual(saved, { configured: true, contact: 'Desktop Smoke Contact', ended: 'ended' })
+    assert.deepEqual(saved, { configured: true, contact: 'Desktop Smoke Contact', ended: 'ended',
+      confirmed: true, previous: 'ended', question: '你好', sameContact: true,
+      dialogue: [['user', exitText], ['assistant', exitReply]], summaries: ['system'] })
+
+    // 模拟关闭前只来得及暂存一条消息。重新加载后自动补存，成功才删除临时副本。
+    const page = second.page
+    const pending = await page.evaluate(async () => {
+      const [call] = await window.digitalHumanDesktop.invoke('listSessions', [1])
+      const { contactId, sessionId, callMode } = call
+      const id = `${sessionId}:a:${crypto.randomUUID()}`
+      const key = `dhl:transcript:v1:${contactId}:${sessionId}:${id}`
+      localStorage.setItem(key, JSON.stringify({
+        contactId, sessionId, callMode, recovery: true,
+        message: { id, role: 'avatar', content: '重启后补存的消息', at: Date.now() },
+      }))
+      return key
+    })
+    await page.reload()
+    await page.waitForFunction(key => localStorage.getItem(key) === null, pending)
+    await openLatestHistory(page)
+    await page.getByRole('button', { name: '查看本次转写' }).click()
+    const transcript = page.getByRole('dialog', { name: /本次通话转写/ })
+    await transcript.getByText('重启后补存的消息', { exact: true }).waitFor()
+    assert.deepEqual(await transcript.locator('.chat-msg').allTextContents(), [exitText, exitReply, '重启后补存的消息'])
+    assert.equal(await transcript.getByRole('textbox').count(), 0)
+    await transcript.getByRole('button', { name: '关闭' }).click()
+
+    // 载入历史中的联系人只填表，不应产生新通话。
+    await installMockRtc(page)
+    const [bound] = await page.evaluate(() => window.digitalHumanDesktop.invoke('listSessions', [1, true]))
+    const readBoundMessages = () => page.evaluate(id => window.digitalHumanDesktop.invoke('listMessages', [id, 50]), bound.contactId)
+    const before = await readBoundMessages()
+    const callsBefore = createdCalls
+    await page.getByRole('button', { name: '带入通话设置' }).click()
+    await page.locator('.stage-caption').getByText('桌面通话联系人', { exact: true }).waitFor()
+    await page.getByText('已载入形象图片', { exact: true }).waitFor()
+    assert.equal(await page.locator('.status-pill').getAttribute('data-state'), 'idle')
+    assert.equal(createdCalls, callsBefore)
+
+    // 解除关联后重新拨号，收到双方文字就直接刷新页面。
+    await page.getByRole('button', { name: '解除关联' }).click()
+    await page.getByRole('checkbox', { name: '实时转写并保存到本机历史' }).check()
+    await page.getByTitle('发起通话').click()
+    await page.locator('.status-pill[data-state="ready"]').waitFor()
+    assert.equal(createdCalls, callsBefore + 1)
+    const localText = `只存在本机 ${randomUUID()}`
+    const localReply = `已收到：${localText}`
+    await page.getByPlaceholder('向数字人发送文字（由数字人念出）').fill(localText)
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await page.getByRole('log', { name: '实时转写与通话状态' }).getByText(localReply, { exact: true }).waitFor()
+    await page.reload()
+    await openLatestHistory(page)
+    await page.getByRole('button', { name: '查看本机转写' }).click()
+    const local = page.getByRole('dialog', { name: /本机.*本次通话转写/ })
+    await local.getByText(localReply, { exact: true }).waitFor()
+    assert.deepEqual(await local.locator('.chat-msg').allTextContents(), [localText, localReply])
+    assert.equal(await local.getByRole('textbox').count(), 0)
+    await local.getByRole('button', { name: '关闭' }).click()
+    const [unbound] = await page.evaluate(() => window.digitalHumanDesktop.invoke('listSessions', [1, true]))
+    assert.equal(unbound.contactId, null)
+    assert.equal(unbound.hasTranscript, false)
+    assert.deepEqual(await readBoundMessages(), before)
+
+    // 等假上游确认结束后清除本机转写，再刷新核对通话本身和原联系人记录仍在。
+    await page.getByRole('button', { name: '同步状态和计费时长' }).click()
+    await page.getByText('已同步上游记录', { exact: true }).waitFor()
+    await page.evaluate(() => {
+      const originalConfirm = window.confirm
+      window.confirm = message => {
+        window.confirm = originalConfirm
+        return /清除.*本机.*转写/.test(message)
+      }
+    })
+    await page.getByRole('button', { name: '清除本机转写' }).click()
+    await page.getByText('已清除本次转写', { exact: true }).waitFor()
+    await page.reload()
+    await openLatestHistory(page)
+    await page.getByText(`会话 ID ${unbound.sessionId}`, { exact: true }).waitFor()
+    assert.equal(await page.getByRole('button', { name: '查看本机转写' }).count(), 0)
+    assert.deepEqual(await readBoundMessages(), before)
   } finally {
     await second.app.close()
   }

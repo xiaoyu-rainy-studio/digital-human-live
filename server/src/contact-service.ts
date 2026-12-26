@@ -1,14 +1,37 @@
 import crypto from 'node:crypto'
+import { imageIssue } from '../../shared/call-input'
+import { validTranscriptId } from '../../shared/transcript'
 import { loadConfig } from './config'
 import type { DB } from './db'
-import { ValidationError } from './live-service'
+import { ACTIVE_SESSION_WINDOW_MS, isSignalClosed, ValidationError } from './live-service'
 
 const MAX_HISTORY_MESSAGES = 24
 const MAX_REPLY_TOKENS = 900
-const MAX_KNOWLEDGE_TEXT_CHARS = 12_000
+
+export class ContactNotFound extends ValidationError {}
+
+interface CallMessage {
+  id: string
+  role: 'user' | 'avatar'
+  content: string
+  at?: number
+}
+
+interface BoundCall {
+  userId: string
+  contactId: string
+  sessionId: string
+  callMode: string
+  status: string
+  createdAt: number
+  endedAt: number | null
+}
 
 export class ContactService {
-  constructor(private db: DB) {}
+  constructor(
+    private db: DB,
+    private isStartingCall: (userId: string, contactId: string) => boolean,
+  ) {}
 
   listContacts(userId: string) {
     const rows = this.db
@@ -25,8 +48,8 @@ export class ContactService {
     const userNickname = text(body.userNickname, body.user_nickname)
     const memory = limit(text(body.memory), 20_000)
     const speechStyle = limit(text(body.speechStyle, body.speech_style), 4_000)
-    const persona = limit(firstText(text(body.persona), buildPersona(name, relation, userNickname, memory, speechStyle)), 50_000)
-    const avatarUri = text(body.avatarUri, body.avatar_uri)
+    const persona = limit(text(body.persona), 50_000) || buildPersona(name, relation, userNickname, memory, speechStyle)
+    const avatarUri = contactAvatar(body)
     const voice = firstText(text(body.voice), 'Tina') || 'Tina'
     const knowledgeTitle = text(body.knowledgeTitle, body.knowledge_title)
     const knowledgeUri = text(body.knowledgeUri, body.knowledge_uri)
@@ -36,25 +59,27 @@ export class ContactService {
 
     const contactId = crypto.randomUUID()
     const now = Date.now()
-    this.db
-      .prepare(
-        `INSERT INTO contacts (
-           id, user_id, name, relation, user_nickname, persona, memory, speech_style,
-           avatar_uri, voice, knowledge_title, knowledge_uri, knowledge_text,
-           last_message, pinned, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        contactId, userId, name, relation, userNickname, persona, memory, speechStyle,
-        avatarUri, voice, knowledgeTitle, knowledgeUri, knowledgeText,
-        lastMessage, pinned, now, now,
-      )
-    this.insertMessage(contactId, userId, 'assistant', lastMessage, null)
-    return this.requireContact(userId, contactId)
+    return this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO contacts (
+             id, user_id, name, relation, user_nickname, persona, memory, speech_style,
+             avatar_uri, voice, knowledge_title, knowledge_uri, knowledge_text,
+             last_message, pinned, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          contactId, userId, name, relation, userNickname, persona, memory, speechStyle,
+          avatarUri, voice, knowledgeTitle, knowledgeUri, knowledgeText,
+          lastMessage, pinned, now, now,
+        )
+      this.insertMessage(contactId, userId, 'assistant', lastMessage, null)
+      return this.requireContact(userId, contactId)
+    })
   }
 
   updateContact(userId: string, contactId: string, body: Record<string, any>) {
-    this.requireContact(userId, contactId)
+    const previous = this.requireContact(userId, contactId)
     const has = (...keys: string[]) => keys.some(key => key in body)
     const name = limit(text(body.name), 80)
     if (has('name') && !name) throw new ValidationError('请填写角色姓名')
@@ -67,13 +92,27 @@ export class ContactService {
         values.push(value)
       }
     }
+    const relation = has('relation') ? text(body.relation) : previous.relation
+    const nickname = has('userNickname', 'user_nickname') ? text(body.userNickname, body.user_nickname) : previous.userNickname
+    const memory = has('memory') ? limit(text(body.memory), 20_000) : previous.memory
+    const style = has('speechStyle', 'speech_style') ? limit(text(body.speechStyle, body.speech_style), 4_000) : previous.speechStyle
     setField('name', ['name'], name)
-    setField('relation', ['relation'], text(body.relation))
-    setField('user_nickname', ['userNickname', 'user_nickname'], text(body.userNickname, body.user_nickname))
-    setField('persona', ['persona'], limit(text(body.persona), 50_000))
-    setField('memory', ['memory'], limit(text(body.memory), 20_000))
-    setField('speech_style', ['speechStyle', 'speech_style'], limit(text(body.speechStyle, body.speech_style), 4_000))
-    setField('avatar_uri', ['avatarUri', 'avatar_uri'], text(body.avatarUri, body.avatar_uri))
+    setField('relation', ['relation'], relation)
+    setField('user_nickname', ['userNickname', 'user_nickname'], nickname)
+    if (has('persona') || previous.autoPersona) {
+      // 旧客户端会将原来的自动人设原样传回，局部更新则可能只传姓名或记忆。
+      const submitted = limit(text(body.persona), 50_000)
+      const persona = !submitted || (previous.autoPersona && submitted === previous.persona)
+        ? buildPersona(name || previous.name, relation, nickname, memory, style)
+        : submitted
+      if (persona !== previous.persona) {
+        updates.push('persona = ?')
+        values.push(persona)
+      }
+    }
+    setField('memory', ['memory'], memory)
+    setField('speech_style', ['speechStyle', 'speech_style'], style)
+    setField('avatar_uri', ['avatarUri', 'avatar_uri'], contactAvatar(body))
     setField('voice', ['voice'], text(body.voice))
     setField('knowledge_title', ['knowledgeTitle', 'knowledge_title'], text(body.knowledgeTitle, body.knowledge_title))
     setField('knowledge_uri', ['knowledgeUri', 'knowledge_uri'], text(body.knowledgeUri, body.knowledge_uri))
@@ -97,58 +136,174 @@ export class ContactService {
     const row = this.db
       .prepare(`SELECT * FROM contacts WHERE id = ? AND user_id = ?`)
       .get(contactId, userId) as any
-    if (!row) throw new ValidationError('角色不存在或无权访问')
+    if (!row) throw new ContactNotFound('角色不存在或无权访问')
     return this.contactView(row)
   }
 
   deleteContact(userId: string, contactId: string) {
-    this.requireContact(userId, contactId)
-    this.db.prepare(`DELETE FROM contact_messages WHERE contact_id = ? AND user_id = ?`).run(contactId, userId)
-    this.db.prepare(`DELETE FROM contacts WHERE id = ? AND user_id = ?`).run(contactId, userId)
-    return { deleted: true }
+    if (this.isStartingCall(userId, contactId)) throw new ValidationError('该联系人正在拨号，请先取消或挂断再删除')
+    return this.transaction(() => {
+      this.requireContact(userId, contactId)
+      // 另一窗口没有本页的通话状态，也不能在转写落库期间删除同一联系人。
+      const active = this.db.prepare(
+        `SELECT 1 FROM live_sessions WHERE contact_id = ? AND user_id = ?
+           AND status NOT IN ('ending', 'ended', 'closed', 'failed', 'cancelled', 'unconfirmed')
+           AND COALESCE(client_last_seen_at, created_at) > ? LIMIT 1`,
+      ).get(contactId, userId, Date.now() - ACTIVE_SESSION_WINDOW_MS)
+      if (active) throw new ValidationError('该联系人正在通话，请先挂断再删除')
+      this.db.prepare(`DELETE FROM contact_messages WHERE contact_id = ? AND user_id = ?`).run(contactId, userId)
+      this.db.prepare(`DELETE FROM contacts WHERE id = ? AND user_id = ?`).run(contactId, userId)
+      return { deleted: true }
+    })
   }
 
-  listMessages(userId: string, contactId: string, limit: number) {
-    this.requireContact(userId, contactId)
-    const safeLimit = Math.max(1, Math.min(limit || 60, 100))
+  listMessages(userId: string, contactId: string, limit: number, before?: string, sessionId?: string) {
+    const safeLimit = Math.max(1, Math.min(Math.trunc(limit) || 60, 100))
+    const values: (string | number)[] = [contactId, userId]
+    let scope = 'contact_id = ? AND user_id = ?'
+    if (sessionId !== undefined) {
+      this.requireBoundCall(userId, contactId, sessionId)
+      scope += " AND session_id = ? AND role IN ('user', 'assistant')"
+      values.push(sessionId)
+    } else {
+      this.requireContact(userId, contactId)
+    }
+    let cursor = ''
+    if (before) {
+      // 同毫秒的转写按 rowid 排序。分页起点与消息列表使用相同范围。
+      const anchor = this.db.prepare(
+        `SELECT created_at, rowid AS position FROM contact_messages WHERE id = ? AND ${scope}`,
+      ).get(before, ...values) as { created_at: number; position: number } | undefined
+      if (!anchor) throw new ValidationError('找不到该联系人的消息，请重新打开对话记录')
+      cursor = 'AND (created_at, rowid) < (?, ?)'
+      values.push(anchor.created_at, anchor.position)
+    }
     const rows = this.db
       .prepare(
-        `SELECT * FROM (
-           SELECT * FROM contact_messages WHERE contact_id = ? AND user_id = ?
-           ORDER BY created_at DESC LIMIT ?
-         ) ORDER BY created_at ASC`,
+        `SELECT id, role, content, model, created_at FROM contact_messages
+         WHERE ${scope} ${cursor}
+         ORDER BY created_at DESC, rowid DESC LIMIT ?`,
       )
-      .all(contactId, userId, safeLimit) as any[]
-    return rows.map(row => this.messageView(row))
+      .all(...values, safeLimit) as any[]
+    return rows.reverse().map(row => this.messageView(row))
   }
 
   async sendMessage(userId: string, contactId: string, body: Record<string, any>) {
     const contact = this.requireContact(userId, contactId)
     const content = requiredText(body, ['content'], '请输入消息内容')
+    if (content.length > 8_000) throw new ValidationError('每条消息最多 8000 字')
     const model = firstText(text(body.model, body.modelId, body.modelCode), loadConfig().chat.model) || ''
 
-    const userMessage = this.insertMessage(contactId, userId, 'user', limit(content, 8_000) || '', model || null)
-    const history = this.listMessages(userId, contactId, MAX_HISTORY_MESSAGES)
+    const history = this.listMessages(userId, contactId, MAX_HISTORY_MESSAGES - 1)
     const upstreamMessages = buildUpstreamMessages(contact, history)
-    const completion = await chatCompletion(upstreamMessages, model)
-    const reply = completion.content || '我在，慢慢说。'
-    const assistantMessage = this.insertMessage(contactId, userId, 'assistant', reply, completion.model)
-    this.db
-      .prepare(`UPDATE contacts SET last_message = ?, updated_at = ? WHERE id = ? AND user_id = ?`)
-      .run(reply, Date.now(), contactId, userId)
+    upstreamMessages.push({ role: 'user', content })
+    const completion = await chatCompletion(upstreamMessages, model).catch(error => {
+      if (error?.name === 'TimeoutError') throw new ValidationError('文字聊天超时，请稍后重试')
+      if (error instanceof TypeError) throw new ValidationError('无法连接文字聊天服务，请检查网络和服务地址')
+      throw error
+    })
+    if (!completion.content) throw new ValidationError('未收到文字回复，请重试')
 
-    return {
-      userMessage,
-      assistantMessage,
-      content: reply,
-      model: completion.model,
-      provider: completion.provider,
+    // 等待上游期间联系人可能被删除。收到回复后再一起写入，失败重试不会重复保存提问。
+    return this.transaction(() => {
+      this.requireContact(userId, contactId)
+      const userMessage = this.insertMessage(contactId, userId, 'user', content, model || null)
+      const assistantMessage = this.insertMessage(contactId, userId, 'assistant', completion.content, completion.model)
+      this.db
+        .prepare(`UPDATE contacts SET last_message = ?, updated_at = ? WHERE id = ? AND user_id = ?`)
+        .run(completion.content, Date.now(), contactId, userId)
+      return { userMessage, assistantMessage, ...completion }
+    })
+  }
+
+  recordCallMessage(userId: string, contactId: string, sessionId: string, message: CallMessage): void {
+    this.transaction(() => {
+      const call = this.requireBoundCall(userId, contactId, sessionId)
+      this.insertCallMessages(call, [message], Date.now())
+    })
+  }
+
+  finishCallHistory(userId: string, contactId: string, sessionId: string, callMode: string): void {
+    this.transaction(() => {
+      const call = this.requireBoundCall(userId, contactId, sessionId)
+      this.saveCallSummary(call, callMode)
+    })
+  }
+
+  private requireBoundCall(userId: string, contactId: string, sessionId: string): BoundCall {
+    const call = this.db.prepare(
+      `SELECT s.user_id AS userId, s.contact_id AS contactId, s.id AS sessionId, s.call_mode AS callMode, s.status,
+              s.created_at AS createdAt, s.ended_at AS endedAt
+       FROM live_sessions s JOIN contacts c ON c.id = s.contact_id AND c.user_id = s.user_id
+       WHERE s.id = ? AND s.user_id = ? AND s.contact_id = ?`,
+    ).get(sessionId, userId, contactId) as BoundCall | undefined
+    if (!call) throw new ValidationError('通话会话不存在或不属于当前联系人')
+    return call
+  }
+
+  private insertCallMessages(call: BoundCall, messages: CallMessage[], fallbackAt: number) {
+    const insert = this.prepareTranscriptInsert()
+    const now = Date.now()
+    let saved = 0
+    for (const item of messages) {
+      if (!item || !validTranscriptId(call.sessionId, item.role, item.id) ||
+          typeof item.content !== 'string' || !item.content.trim()) {
+        throw new ValidationError('通话转写记录无效')
+      }
+      const at = typeof item.at === 'number' && Number.isSafeInteger(item.at) ? item.at : fallbackAt
+      const result = insert.run(
+        crypto.randomUUID(), call.contactId, call.userId, item.role === 'user' ? 'user' : 'assistant',
+        item.content, call.sessionId, item.id, Math.max(call.createdAt, Math.min(now, at)),
+      )
+      if (result.changes > 0) saved++
     }
+    return saved
+  }
+
+  private saveCallSummary(call: BoundCall, finishedMode?: string) {
+    const { sessionId, userId, contactId } = call
+    const id = `call-summary:${sessionId}`
+    const existing = this.db.prepare('SELECT content FROM contact_messages WHERE id = ?').get(id) as { content: string } | undefined
+    // 在线补交只保存正文。信令桥主动收尾可能比会话状态同步更早。
+    if (finishedMode === undefined && !existing && !isSignalClosed(call.status)) return ''
+    const { count, lastAt } = this.db.prepare(
+      `SELECT COUNT(*) AS count, MAX(created_at) AS lastAt FROM contact_messages
+       WHERE session_id = ? AND contact_id = ? AND user_id = ? AND role IN ('user', 'assistant')`,
+    ).get(sessionId, contactId, userId) as { count: number; lastAt: number | null }
+    if (!count || lastAt == null) return ''
+    const mode = (call.callMode || finishedMode) === 'video' ? '视频' : '语音'
+    const summary = `${mode}通话已结束，已保存 ${count} 条对话记录`
+    if (existing?.content === summary) return summary
+
+    // 只有新增转写才重排摘要。保留对外 ID，刷新 rowid，使摘要排在同毫秒的末条转写之后。
+    this.db.prepare(
+      `INSERT OR REPLACE INTO contact_messages (id, contact_id, user_id, role, content, model, session_id, created_at)
+       VALUES (?, ?, ?, 'system', ?, 'vidu-s1-live', ?, ?)`,
+    ).run(id, contactId, userId, summary, sessionId, lastAt)
+    // 补存旧通话时不覆盖更新的聊天预览，也不按重试时间把联系人移到最前。
+    this.db.prepare(
+      `UPDATE contacts SET last_message = ?, updated_at = MAX(updated_at, ?)
+       WHERE id = ? AND user_id = ? AND ? = (
+         SELECT id FROM contact_messages WHERE contact_id = ? AND user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1
+       )`,
+    ).run(summary, lastAt, contactId, userId, id, contactId, userId)
+    return summary
   }
 
   appendCallHistory(userId: string, contactId: string, body: Record<string, any>) {
-    this.requireContact(userId, contactId)
     const sessionText = text(body.sessionId, body.session_id)
+    if (!Array.isArray(body.messages)) throw new ValidationError('缺少通话转写记录')
+    if (body.recovery === true) {
+      if (!sessionText) throw new ValidationError('缺少通话会话 ID')
+      return this.transaction(() => {
+        const call = this.requireBoundCall(userId, contactId, sessionText)
+        const saved = this.insertCallMessages(call, body.messages, call.endedAt ?? call.createdAt)
+        return { saved, summary: this.saveCallSummary(call) }
+      })
+    }
+
+    // 旧客户端仍可把未预先绑定联系人的会话主动追加到指定联系人。
+    this.requireContact(userId, contactId)
     let sessionId: string | null = null
     if (sessionText) {
       if (!/^[0-9a-fA-F-]{36}$/.test(sessionText.trim())) {
@@ -163,16 +318,22 @@ export class ContactService {
         .get(sessionId, userId, contactId) as { count: number }
       if (owned.count === 0) throw new ValidationError('通话会话不存在或不属于当前联系人')
     }
-    const items = Array.isArray(body.messages) ? body.messages.slice(0, 100) : null
-    if (!items) throw new ValidationError('缺少通话转写记录')
+    const mode = text(body.callMode, body.call_mode)?.toLowerCase() === 'video' ? '视频' : '语音'
+    return this.transaction(() => this.saveTranscript(userId, contactId, sessionId, mode, body.messages))
+  }
 
-    let saved = 0
-    let index = 0
-    const insert = this.db.prepare(
+  private prepareTranscriptInsert() {
+    return this.db.prepare(
       `INSERT INTO contact_messages (id, contact_id, user_id, role, content, model, session_id, source_event_id, created_at)
        VALUES (?, ?, ?, ?, ?, 'vidu-s1-live', ?, ?, ?)
        ON CONFLICT(contact_id, source_event_id) WHERE source_event_id IS NOT NULL DO NOTHING`,
     )
+  }
+
+  private saveTranscript(userId: string, contactId: string, sessionId: string | null, mode: string, items: unknown[]) {
+    let saved = 0
+    let index = 0
+    const insert = this.prepareTranscriptInsert()
     for (const raw of items) {
       if (!raw || typeof raw !== 'object') continue
       const message = raw as Record<string, any>
@@ -187,7 +348,6 @@ export class ContactService {
       if (result.changes > 0) saved += 1
       index += 1
     }
-    const mode = String(text(body.callMode, body.call_mode) || '').toLowerCase() === 'video' ? '视频' : '语音'
     const summary = mode + '通话已结束' + (saved > 0 ? `，已保存 ${saved} 条对话记录` : '')
     if (saved > 0) {
       this.insertMessage(contactId, userId, 'system', summary, 'vidu-s1-live')
@@ -196,6 +356,18 @@ export class ContactService {
         .run(summary, Date.now(), contactId, userId)
     }
     return { saved, summary }
+  }
+
+  private transaction<T>(write: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = write()
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
   }
 
   private insertMessage(contactId: string, userId: string, role: string, content: string, model: string | null) {
@@ -217,12 +389,15 @@ export class ContactService {
   }
 
   private contactView(row: any) {
+    // 旧档案没有标记。只把空值或与当前模板完全一致的内容视为自动生成，保留用户改写。
+    const generated = buildPersona(row.name, row.relation, row.user_nickname, row.memory, row.speech_style)
     return {
       id: row.id,
       name: row.name || '',
       relation: row.relation || '',
       userNickname: row.user_nickname || '',
-      persona: row.persona || '',
+      persona: row.persona || generated,
+      autoPersona: !row.persona || row.persona === generated,
       memory: row.memory || '',
       speechStyle: row.speech_style || '',
       avatarUri: row.avatar_uri || '',
@@ -248,6 +423,13 @@ export class ContactService {
   }
 }
 
+function contactAvatar(body: Record<string, any>) {
+  const uri = text(body.avatarUri, body.avatar_uri)
+  const issue = imageIssue(uri || '')
+  if (issue) throw new ValidationError(issue)
+  return uri
+}
+
 function buildUpstreamMessages(contact: Record<string, any>, history: Record<string, any>[]) {
   const messages: { role: string; content: string }[] = [
     { role: 'system', content: systemPrompt(contact) },
@@ -269,8 +451,10 @@ function systemPrompt(contact: Record<string, any>) {
     if (asText) parts.push(asText)
   }
   addText(contact.persona)
-  addText(contact.memory)
-  addText(contact.speechStyle)
+  if (!contact.autoPersona) {
+    addText(contact.memory)
+    addText(contact.speechStyle)
+  }
   addText(contact.knowledgeText)
   const knowledgeTitle = String(contact.knowledgeTitle ?? '').trim()
   const knowledgeUri = String(contact.knowledgeUri ?? '').trim()
@@ -294,6 +478,7 @@ async function chatCompletion(messages: { role: string; content: string }[], mod
   const url = `${config.baseUrl}/chat/completions`
   const response = await fetch(url, {
     method: 'POST',
+    signal: AbortSignal.timeout(60_000),
     headers: {
       Authorization: `Bearer ${config.apiKey}`,
       'Content-Type': 'application/json',
@@ -326,7 +511,7 @@ function buildPersona(name: string, relation: string | null, userNickname: strin
   if (userNickname) lines.push(`你称呼用户为：${userNickname}。`)
   if (memory) lines.push(`你们之间的记忆、背景和性格设定：${memory}`)
   if (speechStyle) lines.push(`你的说话方式和口头禅：${speechStyle}`)
-  return lines.join('\n')
+  return lines.join('\n').slice(0, 50_000)
 }
 
 function greetingFor(name: string, userNickname: string | null) {
@@ -368,5 +553,3 @@ function limit(value: string | null | undefined, max: number) {
 function toIso(ms: number | null | undefined) {
   return ms ? new Date(ms).toISOString() : null
 }
-
-export { MAX_KNOWLEDGE_TEXT_CHARS }

@@ -17,6 +17,7 @@ export interface LiveVoiceOption {
   state?: string
   demoAudio?: string
   cloneError?: string
+  retryUnconfirmed?: boolean
 }
 
 export interface LiveRtcInfo {
@@ -63,7 +64,14 @@ export interface LiveSession {
   rtcToken?: string
   rtcTokenExpireAt?: number | string
   billedSeconds?: number
+  syncSucceeded?: boolean
+  billingConfirmed?: boolean
+  canRetryHangup?: boolean
   contactId?: string | null
+  transcriptStorage?: 'bridge' | 'local'
+  contactName?: string | null
+  contactExists?: boolean
+  hasTranscript?: boolean
   hangupReason?: string
   errorMessage?: string
   createdAt?: string
@@ -95,6 +103,7 @@ export interface LiveTranscriptItem {
 export interface LiveContact {
   id: string
   name: string
+  autoPersona?: boolean
   relation: string
   userNickname: string
   persona: string

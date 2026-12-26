@@ -10,6 +10,7 @@ export type DesktopSignalEvent =
 
 export interface DesktopBridge {
   invoke<T>(action: DesktopAction, args: unknown[]): Promise<T>
+  openViduSettings(): Promise<void>
   openSignal(id: string, sessionId: string): Promise<void>
   sendSignal(id: string, payload: string): void
   closeSignal(id: string): void
