@@ -3,7 +3,7 @@ import { loadConfig, upstreamLabel, type UpstreamConfig } from './config'
 /** 上游 REST 调用失败（非 2xx / 网络异常 / 重试耗尽） */
 export class UpstreamError extends Error {
   status: number
-  constructor(message: string, status = 502) {
+  constructor(message: string, status = 502, readonly outcomeUnknown = false) {
     super(message)
     this.status = status
   }
@@ -20,8 +20,24 @@ function sleep(ms: number) {
   return new Promise<void>(resolve => setTimeout(resolve, ms))
 }
 
-function truncate(value: string, max = 600) {
-  return value.length > max ? value.slice(0, max) : value
+// Web 和桌面端使用相同的提示。避免把网关 HTML、整段请求或鉴权字段带到界面和本地记录。
+function responseError(label: string, status: number, body: string, post: boolean) {
+  const unknown = post && (status >= 500 || status === 408)
+  let detail = ''
+  let trace = ''
+  try {
+    const data = JSON.parse(body)
+    const message = data?.error?.message ?? data?.message ?? data?.error
+    if (typeof message === 'string') detail = message.slice(0, 240).trim()
+    if (typeof data?.trace_id === 'string') trace = data.trace_id.slice(0, 100)
+  } catch { /* 网关可能返回 HTML 错误页。 */ }
+
+  if (unknown) detail = '请求结果待确认，请先核对上游记录，避免重复提交。'
+  else if (status === 401 || status === 403) detail = '请检查 API Key 是否有效，以及该账号是否有调用权限。'
+  else if (status === 429) detail = '请求过于频繁，请稍后再试。'
+  else if (/voice is not valid|"fields"\s*:\s*"voice"/i.test(body)) detail = '所选音色不可用，请刷新音色目录或更换音色。'
+  const message = [`${label} 返回 HTTP ${status}`, detail, trace && `追踪号 ${trace}`].filter(Boolean).join(' ')
+  return new UpstreamError(message, 502, unknown)
 }
 
 export interface UpstreamJsonOptions {
@@ -33,8 +49,8 @@ export interface UpstreamJsonOptions {
 /**
  * 上游 JSON 调用（对齐 Java 版语义）：
  * - 鉴权头按配置拼接（Vidu 为 `Authorization: Token <key>`）
- * - 429/502/503/504 与网络异常自动重试 3 次（延迟 500ms * 次数）
- * - 非 2xx 抛 UpstreamError，响应体截断到 600 字符
+ * - 查询可自动重试。创建通话和克隆音色仅在收到明确限流响应时重试。
+ * - 非 2xx 抛 UpstreamError，保留简短错误信息和追踪号
  */
 export async function upstreamJson<T = any>(
   cfg: UpstreamConfig,
@@ -74,17 +90,19 @@ export async function upstreamJson<T = any>(
         signal: controller.signal,
       })
       const text = await response.text()
-      if (isRetryableStatus(response.status) && attempt < RETRY_ATTEMPTS) {
+      if ((method === 'GET' || response.status === 429) && isRetryableStatus(response.status) && attempt < RETRY_ATTEMPTS) {
         console.warn(`[live] 上游 ${method} 返回 HTTP ${response.status}，重试 ${attempt}/${RETRY_ATTEMPTS}`)
         await sleep(RETRY_DELAY_MS * attempt)
         continue
       }
       if (response.status < 200 || response.status >= 300) {
-        throw new UpstreamError(`${label} 返回 ${response.status}: ${truncate(text || '')}`, 502)
+        throw responseError(label, response.status, text, method === 'POST')
       }
       return (text ? JSON.parse(text) : {}) as T
     } catch (error) {
       if (error instanceof UpstreamError) throw error
+      // 请求可能已经成功，不能因超时、断网或响应解析失败重复创建收费资源。
+      if (method === 'POST') throw new UpstreamError(`${label} 请求结果未确认，请先核对上游记录再重试`, 502, true)
       lastError = error
       if (attempt >= RETRY_ATTEMPTS) break
       const reason = error instanceof Error ? error.message : String(error)

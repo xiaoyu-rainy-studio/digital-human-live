@@ -131,9 +131,22 @@ async function launch() {
   const { DatabaseSync } = require('node:sqlite')
   backend = require('./dist-app/server.cjs').createDesktopBackend(environment, file => new DatabaseSync(file))
 
-  const desktopSession = session.fromPartition('digital-human-live')
+  // 跨重启保留本机转写和待补存记录，关闭此分区的 HTTP 缓存。
+  const desktopSession = session.fromPartition('persist:digital-human-live', { cache: false })
   configureSession(desktopSession)
   mainWindow = createWindow(desktopSession, 'preload.cjs', { width: 1280, height: 850, minWidth: 840, minHeight: 620 })
+  // 仅当还有转写只存在内存中时，主页面会请求阻止关闭。
+  mainWindow.webContents.on('will-prevent-unload', event => {
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: 'warning',
+      message: '还有转写没有保存',
+      detail: '当前无法写入本机存储，离开会丢失未保存的内容。请返回页面重试。',
+      buttons: ['返回页面', '仍要离开'],
+      defaultId: 0,
+      cancelId: 0,
+    })
+    if (choice === 1) event.preventDefault()
+  })
 
   function validateMain(event) {
     if (!isSender(event, mainWindow, servesMainPage)) throw new Error('桌面操作来源无效')
@@ -142,6 +155,10 @@ async function launch() {
   ipcMain.handle('desktop:invoke', (event, action, args) => {
     validateMain(event)
     return backend.invoke(action, args)
+  })
+  ipcMain.handle('desktop:open-vidu-settings', event => {
+    validateMain(event)
+    return openSettings()
   })
   ipcMain.handle('desktop:signal-open', (event, id, sessionId) => {
     validateMain(event)
@@ -171,14 +188,21 @@ async function launch() {
   })
 
   async function openSettings() {
+    if (usesCustomProvider) throw new Error('使用自定义上游时无法设置 Vidu API Key')
     if (settingsWindow && !settingsWindow.isDestroyed()) return settingsWindow.focus()
-    settingsWindow = createWindow(desktopSession, 'settings-preload.cjs', {
-      width: 470, height: 260, parent: mainWindow, modal: true, resizable: false, autoHideMenuBar: true,
+    const window = createWindow(desktopSession, 'settings-preload.cjs', {
+      width: 470, height: 250, useContentSize: true, parent: mainWindow, modal: true, resizable: false, autoHideMenuBar: true,
     })
-    settingsWindow.removeMenu()
-    settingsWindow.on('closed', () => { settingsWindow = undefined })
-    await settingsWindow.loadURL(`${APP_URL}${SETTINGS_PAGE}`)
-    settingsWindow?.show()
+    settingsWindow = window
+    window.removeMenu()
+    window.on('closed', () => { if (settingsWindow === window) settingsWindow = undefined })
+    try {
+      await window.loadURL(`${APP_URL}${SETTINGS_PAGE}`)
+      if (!window.isDestroyed()) window.show()
+    } catch {
+      if (!window.isDestroyed()) window.destroy()
+      throw new Error('无法打开 Vidu API Key 设置，请重新启动应用后再试')
+    }
   }
 
   const handleMenuError = error => dialog.showErrorBox('Digital Human Live', error.message)
@@ -196,6 +220,17 @@ async function launch() {
   ]))
 
   await mainWindow.loadURL(`${APP_URL}/`)
+  function disconnectRenderer() {
+    try {
+      backend.disconnectRenderer()
+    } finally {
+      desktopSession.flushStorageData()
+    }
+  }
+  // 首次载入后只监听主窗口。did-navigate 不包含同一文档内的跳转。
+  mainWindow.webContents.on('did-navigate', disconnectRenderer)
+  mainWindow.webContents.on('render-process-gone', disconnectRenderer)
+  mainWindow.once('closed', disconnectRenderer)
   mainWindow.show()
 }
 

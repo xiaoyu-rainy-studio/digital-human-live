@@ -13,7 +13,7 @@ interface SignalObserver {
   onClose(): void
 }
 
-export function connectLiveSignal(sessionId: string, observer: SignalObserver): SignalConnection {
+export function connectLiveSignal(sessionId: string, observer: SignalObserver, archive = false): SignalConnection {
   const desktop = window.digitalHumanDesktop
   if (desktop) {
     const id = crypto.randomUUID()
@@ -54,7 +54,7 @@ export function connectLiveSignal(sessionId: string, observer: SignalObserver): 
         reject(new Error('信令连接已关闭'))
         return
       }
-      const client = new WebSocket(wsUrl(ticket.wsPath))
+      const client = new WebSocket(wsUrl(ticket.wsPath + (archive ? '&transcript=bridge' : '')))
       socket = client
       client.onopen = () => resolve()
       client.onerror = () => reject(new Error('信令连接失败，请检查会话状态或网络连通性'))
@@ -69,6 +69,7 @@ export function connectLiveSignal(sessionId: string, observer: SignalObserver): 
     ready,
     send: payload => socket?.send(payload),
     close() {
+      if (closed) return
       closed = true
       socket?.close()
     },

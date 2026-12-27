@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { api, getToken, setToken } from '../api/client'
+import { getToken, setToken } from '../api/client'
+import { liveApi } from '../api/live'
 
 const emit = defineEmits<{ (e: 'unlocked'): void }>()
 
@@ -9,6 +10,7 @@ const errorText = ref('')
 const checking = ref(false)
 
 async function unlock() {
+  if (checking.value) return
   errorText.value = ''
   const value = token.value.trim()
   if (!value) {
@@ -16,13 +18,11 @@ async function unlock() {
     return
   }
   checking.value = true
-  const previous = getToken()
-  setToken(value)
   try {
-    await api('/api/live/sessions?limit=1')
+    await liveApi.verifyToken(value)
+    setToken(value)
     emit('unlocked')
   } catch (error: any) {
-    setToken(previous)
     errorText.value = error?.message || '口令校验失败'
   } finally {
     checking.value = false
@@ -32,7 +32,7 @@ async function unlock() {
 
 <template>
   <div class="gate">
-    <div class="gate-card">
+    <form class="gate-card" @submit.prevent="unlock">
       <div class="lock">🔒</div>
       <h2>本服务已开启访问口令</h2>
       <p>
@@ -44,15 +44,17 @@ async function unlock() {
           v-model="token"
           class="input"
           type="password"
+          :disabled="checking"
+          aria-label="访问口令"
           placeholder="访问口令"
           autocomplete="current-password"
-          @keydown.enter="unlock"
+          autofocus
         />
       </div>
-      <div v-if="errorText" class="error-banner" style="margin: 0 0 12px">{{ errorText }}</div>
-      <button class="btn primary block" :disabled="checking" @click="unlock">
+      <div v-if="errorText" class="error-banner" role="alert" style="margin: 0 0 12px">{{ errorText }}</div>
+      <button class="btn primary block" type="submit" :disabled="checking">
         {{ checking ? '校验中…' : '进入' }}
       </button>
-    </div>
+    </form>
   </div>
 </template>

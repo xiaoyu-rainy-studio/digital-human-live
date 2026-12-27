@@ -23,8 +23,8 @@ function main() {
 
   const tickets = new SignalTicketStore(db)
   const liveService = new LiveService(db, tickets)
-  const contactService = new ContactService(db)
-  const bridge = new SignalBridge(new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 }), liveService)
+  const contactService = new ContactService(db, (userId, contactId) => liveService.isStartingCall(userId, contactId))
+  const bridge = new SignalBridge(new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 }), liveService, contactService)
 
   const app = express()
   app.disable('x-powered-by')

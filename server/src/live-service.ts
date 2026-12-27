@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { buildCallPrompt, imageIssue } from '../../shared/call-input'
 import { loadConfig } from './config'
 import type { DB } from './db'
 import { SignalTicketStore } from './ticket-store'
@@ -8,12 +9,11 @@ import { UPSTREAM_TIMEOUT, currentUpstream, upstreamJson, UpstreamError } from '
 
 /** 业务校验失败 → HTTP 400 */
 export class ValidationError extends Error {}
+export class SessionNotFound extends ValidationError {}
 
-const MAX_KNOWLEDGE_TEXT_CHARS = 12_000
-const MAX_PERSONA_CHARS = 50_000
 const MAX_GREETING_CHARS = 2_000
 const DEFAULT_IDLE_TIMEOUT_SECONDS = 300
-const ACTIVE_SESSION_WINDOW_MS = 90_000
+export const ACTIVE_SESSION_WINDOW_MS = 90_000
 
 const OFFICIAL_VOICES = [
   officialVoice('Tina', '甜甜 Tina', '温暖甜美，表达自然，适合日常陪伴与客服场景'),
@@ -29,8 +29,11 @@ export interface SessionRecord {
   userId: string
   liveId: string
   callMode: string
+  contactId: string | null
   status: string
 }
+
+type CancelUnrecordedCall = (session: SessionRecord) => Promise<boolean>
 
 interface SessionRow {
   id: string
@@ -50,6 +53,7 @@ interface SessionRow {
   credits_cost: number | null
   contact_id: string | null
   trace_id: string | null
+  client_last_seen_at: number | null
   hangup_reason: string | null
   error_message: string | null
   created_at: number
@@ -62,6 +66,10 @@ function officialVoice(id: string, name: string, description: string) {
 }
 
 export class LiveService {
+  private readonly creating = new Map<string, string | null>()
+  private readonly cloning = new Set<string>()
+  private catalogRevision = 0
+
   constructor(
     private db: DB,
     private tickets: SignalTicketStore,
@@ -69,9 +77,25 @@ export class LiveService {
 
   // ---------- 会话 ----------
 
-  async createSession(userId: string, body: Record<string, any>) {
+  isStartingCall(userId: string, contactId: string) {
+    return this.creating.get(userId) === contactId
+  }
+
+  async createSession(userId: string, body: Record<string, any>, cancelUnrecorded: CancelUnrecordedCall) {
+    // 上游返回前数据库还没有会话，两次并发点击也只能创建一次。
+    if (this.creating.has(userId)) throw new ValidationError('正在创建通话，请稍候')
+    this.creating.set(userId, uuidOrNull(text(body.contactId, body.contact_id)))
+    try {
+      return await this.createLive(userId, body, cancelUnrecorded)
+    } finally {
+      this.creating.delete(userId)
+    }
+  }
+
+  private async createLive(userId: string, body: Record<string, any>, cancelUnrecorded: CancelUnrecordedCall) {
     const callMode = normalizeCallMode(text(body.callMode, body.call_mode))
-    const contactId = uuidOrNull(firstText(text(body.contactId), text(body.contact_id)))
+    const requestedContact = text(body.contactId, body.contact_id)
+    const contactId = uuidOrNull(requestedContact)
     const networkType = trimToLength(firstText(text(body.networkType), text(body.network_type)), 32)
     const persona = firstText(text(body.persona), text(body.avatarPersona))
     let imageUri = firstText(text(body.imageUri), text(body.image_uri), text(body.avatarUri))
@@ -82,16 +106,18 @@ export class LiveService {
 
     if (!hasText(persona)) throw new ValidationError('请填写数字人人设')
     if (!hasText(imageUri)) throw new ValidationError('请提供数字人头像图片地址')
+    const invalidImage = imageIssue(imageUri)
+    if (invalidImage) throw new ValidationError(invalidImage)
+    const { prompt: personaPrompt, knowledge: knowledgePrompt, issue } = buildCallPrompt(persona, knowledgeTitle, knowledgeUri, knowledgeText)
+    if (issue) throw new ValidationError(issue)
+    const greetingInstruction = text(body.greetingInstruction, body.greeting_instruction)
+    if (greetingInstruction && greetingInstruction.length > MAX_GREETING_CHARS) throw new ValidationError('开场白不能超过 2000 个字符')
+    if (requestedContact && (!contactId || !this.db.prepare('SELECT 1 FROM contacts WHERE id = ? AND user_id = ?').get(contactId, userId))) {
+      throw new ValidationError('关联的联系人已不存在，请重新选择或解除关联')
+    }
     this.assertVoiceUsableForLive(userId, voice)
-    this.assertNoActiveSession(userId)
+    await this.assertNoActiveSession(userId)
     imageUri = await normalizeImageUriForUpstream(imageUri)
-
-    const knowledgePrompt = buildKnowledgePrompt(knowledgeTitle, knowledgeUri, knowledgeText)
-    const greetingInstruction = composeGreetingInstruction(
-      firstText(text(body.greetingInstruction), text(body.greeting_instruction)),
-      knowledgePrompt,
-    )
-    const personaPrompt = composePersonaPrompt(persona, knowledgePrompt)
 
     const avatar: Record<string, unknown> = {
       persona: personaPrompt,
@@ -123,46 +149,60 @@ export class LiveService {
     const live = upstream?.live || {}
     const rtc = upstream?.rtc || {}
     const liveId = String(live.id || '')
-    if (!hasText(liveId)) throw new Error('上游创建 Live 成功但未返回 live.id')
+    if (!hasText(liveId)) throw new UpstreamError('上游未返回通话 ID，无法确认创建结果。请先核对上游记录再重试。', 502, true)
 
     const sessionId = crypto.randomUUID()
     const now = Date.now()
-    this.db
-      .prepare(
-        `INSERT INTO live_sessions (
-           id, user_id, live_id, call_mode, persona, avatar_uri, voice,
-           knowledge_title, knowledge_uri, knowledge_text, status,
-           rtc_json, live_json, contact_id, client_last_seen_at, client_network_type,
-           created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        sessionId,
-        userId,
-        liveId,
-        callMode,
-        personaPrompt,
-        imageUri.trim(),
-        voice,
-        knowledgeTitle,
-        knowledgeUri,
-        hasText(knowledgeText) ? trimToLength(knowledgeText, MAX_KNOWLEDGE_TEXT_CHARS) : null,
-        firstText(text(live.status), 'created'),
-        JSON.stringify(rtc || {}),
-        JSON.stringify(upstream || {}),
-        contactId,
-        now,
-        hasText(networkType) ? networkType : null,
-        now,
-        now,
-      )
-    if (hasText(voice)) {
+    let view: Record<string, any>
+    try {
       this.db
         .prepare(
-          `UPDATE custom_voices SET last_used_at = ?, updated_at = ?
-           WHERE voice_id = ? AND user_id = ? AND usage_scope = 'live'`,
+          `INSERT INTO live_sessions (
+             id, user_id, live_id, call_mode, persona, avatar_uri, voice,
+             knowledge_title, knowledge_uri, knowledge_text, status,
+             rtc_json, live_json, contact_id, client_last_seen_at, client_network_type,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(now, now, voice, userId)
+        .run(
+          sessionId,
+          userId,
+          liveId,
+          callMode,
+          personaPrompt,
+          imageUri.trim(),
+          voice,
+          knowledgeTitle,
+          knowledgeUri,
+          knowledgeText,
+          text(live.status)?.toLowerCase() || 'created',
+          JSON.stringify(rtc || {}),
+          JSON.stringify(upstream || {}),
+          contactId,
+          now,
+          hasText(networkType) ? networkType : null,
+          now,
+          now,
+        )
+      view = this.sessionView(sessionId, userId, upstream)
+    } catch (error) {
+      // 此时上游已经分配资源，不能等客户端用一个它从未收到的会话 ID 挂断。
+      console.warn(`[live] 创建通话后本地写入失败，liveId=${liveId}`, error)
+      const sent = await cancelUnrecorded({ sessionId, userId, liveId, callMode, contactId, status: 'created' })
+      const result = sent ? '已尝试挂断，结果待确认' : '未能发送挂断请求'
+      throw new UpstreamError(`本地通话记录保存失败，${result}。请先核对上游通话 ${liveId}，并检查本机存储空间。`, 502, true)
+    }
+    if (hasText(voice)) {
+      try {
+        this.db
+          .prepare(
+            `UPDATE custom_voices SET last_used_at = ?, updated_at = ?
+             WHERE voice_id = ? AND user_id = ? AND usage_scope = 'live'`,
+          )
+          .run(now, now, voice, userId)
+      } catch {
+        console.warn(`[live] 更新音色使用时间失败，sessionId=${sessionId}`)
+      }
     }
     if (hasText(knowledgePrompt)) {
       this.recordEvent(sessionId, userId, 'local', 'knowledge_context', {
@@ -173,15 +213,17 @@ export class LiveService {
       })
     }
     this.recordEvent(sessionId, userId, 'upstream', 'create_live', upstream)
-    return this.sessionView(sessionId, userId, upstream)
+    return view
   }
 
   async listVoices(userId: string) {
     const cfg = currentUpstream()
-    let catalog: any[] = []
+    const revision = this.catalogRevision
+    let catalog = normalizeVoiceList(null)
     let customVoiceSyncSucceeded = true
     try {
       const upstream = await upstreamJson<any>(cfg, '/live/v1/voices', { timeoutMs: UPSTREAM_TIMEOUT.query })
+      if (!Array.isArray(upstream?.voices)) throw new Error('音色列表格式无效')
       catalog = normalizeVoiceList(upstream)
     } catch (error) {
       customVoiceSyncSucceeded = false
@@ -194,6 +236,29 @@ export class LiveService {
          ORDER BY updated_at DESC`,
       )
       .all(userId) as any[]
+    // 只用克隆结束后发起的查询校正结果。旧响应不能覆盖刚完成的克隆或另一窗口的同步。
+    if (customVoiceSyncSucceeded && revision === this.catalogRevision) {
+      const remote = new Map(catalog.map(item => [item.id.toLowerCase(), item]))
+      for (const row of stored) {
+        if (this.cloning.has(row.voice_id)) continue
+        const match = remote.get(row.voice_id.toLowerCase())
+        // processing 是尚未收到响应的本地请求（含旧版本中断的记录）。
+        // pending 已被上游接收，有的目录只列已完成任务，缺席不代表可以重提。
+        const state = match ? storedVoiceState(match.state) : row.state === 'processing' ? 'unknown' : row.state
+        const demo = match?.demoAudio || row.demo_audio_url
+        if (state === 'unknown' && !match) row.retryUnconfirmed = true
+        if (state === row.state && demo === row.demo_audio_url) continue
+        const error = state === 'failed' ? row.clone_error || '上游报告音色克隆失败' : null
+        this.db.prepare(`UPDATE custom_voices SET state = ?, demo_audio_url = ?, clone_error = ?, updated_at = ?
+          WHERE voice_id = ? AND user_id = ? AND usage_scope = 'live'`)
+          .run(state, demo, error, Date.now(), row.voice_id, userId)
+        Object.assign(row, { state, demo_audio_url: demo, clone_error: error })
+      }
+      this.catalogRevision++
+    }
+    for (const row of stored) {
+      if (row.state === 'processing' && !this.cloning.has(row.voice_id) && !customVoiceSyncSucceeded) row.state = 'unknown'
+    }
     return {
       voices: mergeStoredCustomVoices(catalog, stored),
       defaultVoiceId: 'Tina',
@@ -211,13 +276,19 @@ export class LiveService {
     const voiceId = normalizeVoiceCloneName(
       firstText(text(body.voiceId), text(body.voice_id), text(body.voice), text(body.voiceName)),
     )
-    const referenceText = trimToLength(
-      firstText(text(body.text), text(body.referenceText), text(body.reference_text)),
-      4096,
-    )
+    const referenceText = text(body.text, body.referenceText, body.reference_text) || ''
+    if (referenceText.length > 4096) throw new ValidationError('参考文本不能超过 4096 个字符')
     if (!hasText(voiceId)) throw new ValidationError('声音 ID 不能为空')
     if (!/^[A-Za-z0-9_]{1,64}$/.test(voiceId)) {
       throw new ValidationError('声音 ID 需为 1 到 64 位，仅允许英文字母、数字和下划线')
+    }
+    if (isOfficialVoice(voiceId)) throw new ValidationError('该 ID 属于官方音色，请更换声音 ID')
+    const existing = this.db.prepare(
+      `SELECT voice_id, user_id, state FROM custom_voices WHERE voice_id = ? COLLATE NOCASE`,
+    ).get(voiceId) as { voice_id: string; user_id: string; state: string } | undefined
+    const retry = existing?.state === 'failed' || (existing?.state === 'unknown' && body.retryUnconfirmed === true)
+    if (existing && (existing.user_id !== userId || !retry || existing.voice_id !== voiceId)) {
+      throw new ValidationError('该声音 ID 已被使用，请更换后重试')
     }
     const payload: Record<string, unknown> = {
       audio_url: audioUrl,
@@ -234,13 +305,14 @@ export class LiveService {
          ON CONFLICT(voice_id) DO UPDATE SET
            source_audio_url = excluded.source_audio_url,
            preview_text = excluded.preview_text,
-           state = 'processing', clone_error = NULL, updated_at = excluded.updated_at
+           state = 'processing', clone_error = NULL, demo_audio_url = NULL, updated_at = excluded.updated_at
          WHERE custom_voices.user_id = excluded.user_id`,
       )
       .run(voiceId, userId, voiceId, audioUrl, referenceText, now, now)
 
     const cfg = currentUpstream()
     let upstream: any
+    this.cloning.add(voiceId)
     try {
       upstream = await upstreamJson<any>(cfg, '/live/v1/voices/clone', {
         method: 'POST',
@@ -248,35 +320,25 @@ export class LiveService {
         timeoutMs: UPSTREAM_TIMEOUT.cloneVoice,
       })
     } catch (error) {
+      const state = error instanceof UpstreamError && error.outcomeUnknown ? 'unknown' : 'failed'
       this.db
-        .prepare(`UPDATE custom_voices SET state = 'failed', clone_error = ?, updated_at = ? WHERE voice_id = ? AND user_id = ?`)
-        .run(trimToLength((error as Error).message, 2000), Date.now(), voiceId, userId)
+        .prepare(`UPDATE custom_voices SET state = ?, clone_error = ?, updated_at = ? WHERE voice_id = ? AND user_id = ?`)
+        .run(state, trimToLength((error as Error).message, 2000), Date.now(), voiceId, userId)
       throw error
+    } finally {
+      this.cloning.delete(voiceId)
+      this.catalogRevision++
     }
-    const demoAudio = firstText(
-      text(upstream?.demo_audio),
-      text(upstream?.demoAudio),
-      text(upstream?.voice?.demo_audio),
-    )
+    const demoAudio = voiceDemo(upstream)
+    const state = voiceState(upstream, (upstream?.voice || demoAudio) ? 'active' : 'unknown')
+    const cloneError = state === 'failed' ? text(upstream?.message, upstream?.voice?.message) || '上游报告音色克隆失败' : null
     this.db
-      .prepare(
-        `INSERT INTO custom_voices (voice_id, user_id, display_name, source_audio_url, demo_audio_url, preview_text, usage_scope, state, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'live', 'active', ?, ?)
-         ON CONFLICT(voice_id) DO UPDATE SET
-           display_name = excluded.display_name,
-           source_audio_url = excluded.source_audio_url,
-           demo_audio_url = COALESCE(excluded.demo_audio_url, custom_voices.demo_audio_url),
-           preview_text = excluded.preview_text,
-           usage_scope = 'live',
-           state = 'active',
-           clone_error = NULL,
-           updated_at = excluded.updated_at
-         WHERE custom_voices.user_id = excluded.user_id`,
-      )
-      .run(voiceId, userId, voiceId, audioUrl, hasText(demoAudio) ? demoAudio : null, referenceText, Date.now(), Date.now())
+      .prepare(`UPDATE custom_voices SET state = ?, demo_audio_url = ?, clone_error = ?, updated_at = ?
+                WHERE voice_id = ? AND user_id = ?`)
+      .run(storedVoiceState(state), demoAudio, cloneError, Date.now(), voiceId, userId)
     return {
       ...(upstream || {}),
-      activationState: 'active',
+      activationState: state,
       voice: voiceId,
       voiceId,
       audioUrl,
@@ -286,6 +348,7 @@ export class LiveService {
 
   createSignalTicket(userId: string, sessionId: string) {
     const session = this.requireSession(userId, sessionId)
+    if (isSignalClosed(session.status)) throw new ValidationError('实时会话已关闭')
     const ticket = this.tickets.issue(sessionId, userId, session.liveId)
     return {
       ticket: ticket.value,
@@ -295,7 +358,8 @@ export class LiveService {
   }
 
   heartbeat(userId: string, sessionId: string, networkType: string) {
-    this.requireSession(userId, sessionId)
+    const session = this.requireSession(userId, sessionId)
+    if (isSignalClosed(session.status)) return { sessionId, alive: false }
     this.db
       .prepare(
         `UPDATE live_sessions
@@ -314,53 +378,96 @@ export class LiveService {
 
   requireSession(userId: string, sessionId: string): SessionRecord {
     const row = this.db
-      .prepare(`SELECT id, user_id, live_id, call_mode, status FROM live_sessions WHERE id = ? AND user_id = ?`)
+      .prepare(`SELECT id, user_id, live_id, call_mode, contact_id, status FROM live_sessions WHERE id = ? AND user_id = ?`)
       .get(sessionId, userId) as any
-    if (!row) throw new ValidationError('Live 会话不存在或无权访问')
+    if (!row) throw new SessionNotFound('通话不存在或无权访问')
     return {
       sessionId: row.id,
       userId: row.user_id,
       liveId: String(row.live_id || ''),
       callMode: row.call_mode,
+      contactId: row.contact_id,
       status: row.status,
     }
   }
 
-  async getSession(userId: string, sessionId: string, syncUpstream: boolean) {
+  async getSession(userId: string, sessionId: string, syncUpstream: boolean): Promise<Record<string, any>> {
     const session = this.requireSession(userId, sessionId)
     if (syncUpstream && hasText(session.liveId)) {
-      await this.syncSessionFromUpstream(sessionId, session.liveId)
+      const syncSucceeded = await this.syncSessionFromUpstream(sessionId, session.liveId)
+      return { ...this.loadSessionView(userId, sessionId), syncSucceeded }
     }
-    return this.loadSessionView(userId, sessionId)
+    const view = this.loadSessionView(userId, sessionId)
+    if (session.contactId) {
+      view.contactExists = Boolean(this.db.prepare('SELECT 1 FROM contacts WHERE id = ? AND user_id = ?').get(session.contactId, userId))
+    }
+    return view
   }
 
-  listSessions(userId: string, limit: number) {
+  listSessions(userId: string, limit: number, summary = false, before?: string) {
     const safeLimit = Math.max(1, Math.min(limit || 20, 50))
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM live_sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`,
-      )
-      .all(userId, safeLimit) as SessionRow[]
+    const values: (string | number)[] = [userId]
+    let cursor = ''
+    if (before) {
+      const anchor = this.db.prepare(
+        'SELECT created_at, rowid AS position FROM live_sessions WHERE user_id = ? AND id = ?',
+      ).get(userId, before) as { created_at: number; position: number } | undefined
+      if (!anchor) throw new ValidationError('通话记录已变化，请刷新后重试')
+      cursor = 'AND (created_at, rowid) < (?, ?)'
+      values.push(anchor.created_at, anchor.position)
+    }
+    const page = `FROM live_sessions WHERE user_id = ? ${cursor} ORDER BY created_at DESC, rowid DESC LIMIT ?`
+    values.push(safeLimit)
+    if (summary) {
+      // 历史列表只取展示字段。数据库中的 billed_seconds 默认值 0 不代表上游确认了零秒。
+      const rows = this.db.prepare(
+        `SELECT id AS sessionId, live_id AS liveId, call_mode AS callMode, status, voice,
+                substr(persona, 1, 201) AS persona, billed_seconds AS billedSeconds,
+                hangup_reason AS hangupReason, error_message AS errorMessage, created_at, client_last_seen_at,
+                contact_id AS contactId,
+                (SELECT name FROM contacts WHERE id = live_sessions.contact_id AND user_id = live_sessions.user_id) AS contactName,
+                EXISTS(SELECT 1 FROM contact_messages m WHERE m.session_id = live_sessions.id
+                       AND m.contact_id = live_sessions.contact_id AND m.user_id = live_sessions.user_id
+                       AND m.role IN ('user', 'assistant')) AS hasTranscript,
+                CASE WHEN json_valid(live_json) THEN COALESCE(json_extract(live_json, '$.live.status'),
+                                                               json_extract(live_json, '$.status')) END AS reportedStatus,
+                CASE WHEN json_valid(live_json) THEN COALESCE(json_extract(live_json, '$.live.billed_seconds'),
+                                                               json_extract(live_json, '$.billed_seconds')) END AS reportedSeconds
+         ${page}`,
+      ).all(...values) as Array<Pick<SessionRow, 'created_at' | 'client_last_seen_at' | 'status'> & {
+        reportedSeconds: unknown; reportedStatus: string | null; hasTranscript: number
+      }>
+      return rows.map(({ created_at, client_last_seen_at, reportedSeconds, reportedStatus, ...row }) => ({
+        ...row,
+        hasTranscript: Boolean(row.hasTranscript),
+        createdAt: toIso(created_at),
+        billingConfirmed: billingConfirmed(reportedStatus, reportedSeconds),
+        canRetryHangup: canRetryHangup(row.status, client_last_seen_at ?? created_at, reportedStatus),
+      }))
+    }
+    const rows = this.db.prepare(`SELECT * ${page}`).all(...values) as SessionRow[]
     return rows.map(row => this.rowToSessionView(row))
   }
 
-  async hangup(userId: string, sessionId: string, reason: string) {
+  beginHangup(userId: string, sessionId: string, reason: string) {
     const session = this.requireSession(userId, sessionId)
-    if (!isTerminalStatus(session.status)) {
+    if (session.status !== 'ending' && !isTerminalStatus(session.status)) {
       this.db
         .prepare(`UPDATE live_sessions SET status = 'ending', hangup_reason = ?, updated_at = ? WHERE id = ? AND user_id = ?`)
         .run(hasText(reason) ? reason : 'user_end', Date.now(), sessionId, userId)
-      if (hasText(session.liveId)) await this.syncSessionFromUpstream(sessionId, session.liveId)
     }
-    return this.loadSessionView(userId, sessionId)
+    return session
   }
 
   markSignalState(sessionId: string, userId: string, status: string, errorMessage: string | null) {
-    this.db
-      .prepare(
-        `UPDATE live_sessions SET status = ?, error_message = COALESCE(?, error_message), updated_at = ? WHERE id = ? AND user_id = ?`,
-      )
-      .run(status, errorMessage, Date.now(), sessionId, userId)
+    try {
+      this.db.prepare(
+        `UPDATE live_sessions SET status = ?, error_message = COALESCE(?, error_message), updated_at = ?
+         WHERE id = ? AND user_id = ? AND status NOT IN ('ending', 'ended', 'closed', 'failed', 'cancelled', 'unconfirmed')`,
+      ).run(status, errorMessage, Date.now(), sessionId, userId)
+    } catch {
+      console.warn(`[live] 无法更新信令状态，sessionId=${sessionId}`)
+    }
   }
 
   recordEvent(sessionId: string, userId: string, direction: string, eventType: string, payload: unknown) {
@@ -393,31 +500,34 @@ export class LiveService {
 
   // ---------- 内部 ----------
 
-  private assertNoActiveSession(userId: string) {
-    const row = this.db
-      .prepare(
-        `SELECT COUNT(*) AS count FROM live_sessions
-         WHERE user_id = ?
-           AND status NOT IN ('ended', 'failed', 'cancelled', 'closed')
-           AND COALESCE(client_last_seen_at, created_at) > ?`,
-      )
-      .get(userId, Date.now() - ACTIVE_SESSION_WINDOW_MS) as { count: number }
-    if (row.count > 0) {
-      throw new ValidationError('已有实时通话正在连接或进行中，请先挂断后再发起新通话')
+  private async assertNoActiveSession(userId: string) {
+    const active = this.db.prepare(
+      `SELECT id, live_id, status, client_last_seen_at, created_at FROM live_sessions
+       WHERE user_id = ? AND status NOT IN ('ended', 'failed', 'cancelled', 'closed', 'unconfirmed')
+       ORDER BY created_at DESC LIMIT 1`,
+    )
+    const row = active.get(userId) as Pick<SessionRow, 'id' | 'live_id' | 'status' | 'client_last_seen_at' | 'created_at'> | undefined
+    if (!row) return
+    if (row.live_id && canRetryHangup(row.status, row.client_last_seen_at ?? row.created_at)) {
+      // 挂断后的首次查询可能早于上游结算。重拨时再确认一次，避免被旧心跳挡住。
+      await this.syncSessionFromUpstream(row.id, row.live_id)
+      if (!active.get(userId)) return
+      throw new ValidationError('上一通通话尚未确认结束，请在「历史」中同步状态或重试挂断')
     }
+    throw new ValidationError('已有实时通话正在连接或进行中，请先挂断后再发起新通话')
   }
 
   private assertVoiceUsableForLive(userId: string, voiceId: string) {
-    if (!hasText(voiceId)) return
+    if (!hasText(voiceId) || isOfficialVoice(voiceId)) return
     const row = this.db
-      .prepare(`SELECT usage_scope, state FROM custom_voices WHERE voice_id = ? AND user_id = ?`)
+      .prepare(`SELECT usage_scope, state FROM custom_voices WHERE voice_id = ? COLLATE NOCASE AND user_id = ?`)
       .get(voiceId, userId) as { usage_scope: string; state: string } | undefined
     if (!row) return
     if (row.usage_scope !== 'live') {
       throw new ValidationError('所选音色来自普通语音合成，不能用于实时数字人。请重新选择实时音色')
     }
     if (!['active', 'success'].includes(String(row.state).toLowerCase())) {
-      throw new ValidationError('所选实时音色尚未可用，请重新克隆或选择其他音色')
+      throw new ValidationError('所选音色尚未可用，请刷新音色目录或选择其他音色')
     }
   }
 
@@ -428,14 +538,15 @@ export class LiveService {
         timeoutMs: UPSTREAM_TIMEOUT.query,
       })
       const live = upstream?.live || upstream || {}
-      const status = firstText(text(live.status), 'unknown')
+      const status = text(live.status)?.toLowerCase()
+      if (!status) return false
       const billedSeconds = intValue(live.billed_seconds, -1)
       const startTime = epochSecondsOrNull(live.start_time)
       const endTime = epochSecondsOrNull(live.end_time)
-      this.db
+      const result = this.db
         .prepare(
           `UPDATE live_sessions
-           SET status = ?,
+           SET status = CASE WHEN status = 'ending' AND ? = 0 THEN status ELSE ? END,
                billed_seconds = CASE WHEN ? >= 0 THEN ? ELSE billed_seconds END,
                credits_cost = COALESCE(?, credits_cost),
                trace_id = COALESCE(?, trace_id),
@@ -444,9 +555,10 @@ export class LiveService {
                started_at = COALESCE(started_at, ?),
                ended_at = COALESCE(?, ended_at),
                updated_at = ?
-           WHERE id = ?`,
+           WHERE id = ? AND (status NOT IN ('ended', 'closed', 'cancelled', 'failed') OR ? = 1)`,
         )
         .run(
+          isTerminalStatus(status) ? 1 : 0,
           status,
           billedSeconds,
           billedSeconds,
@@ -458,10 +570,13 @@ export class LiveService {
           endTime,
           Date.now(),
           sessionId,
+          isTerminalStatus(status) ? 1 : 0,
         )
       this.recordEvent(sessionId, '', 'upstream', 'sync_live', upstream)
+      return result.changes > 0
     } catch (error) {
       console.info(`[live] 同步上游会话失败 sessionId=${sessionId} liveId=${liveId}: ${(error as Error).message}`)
+      return false
     }
   }
 
@@ -469,18 +584,20 @@ export class LiveService {
     const row = this.db
       .prepare(`SELECT * FROM live_sessions WHERE id = ? AND user_id = ?`)
       .get(sessionId, userId) as SessionRow | undefined
-    if (!row) throw new ValidationError('Live 会话不存在或无权访问')
+    if (!row) throw new SessionNotFound('通话不存在或无权访问')
     return this.rowToSessionView(row)
   }
 
   private sessionView(sessionId: string, userId: string, upstream: any) {
     const view = this.loadSessionView(userId, sessionId) as Record<string, any>
     view.upstream = upstream || {}
+    if (view.contactId) view.transcriptStorage = 'bridge'
     return view
   }
 
   private rowToSessionView(row: SessionRow): Record<string, any> {
     const rtc = parseJson(row.rtc_json)
+    const live = parseJson(row.live_json)
     return {
       sessionId: row.id,
       userId: row.user_id,
@@ -500,12 +617,14 @@ export class LiveService {
       rtcToken: strOrNull(rtc?.token),
       rtcTokenExpireAt: rtc?.token_expire_at ?? rtc?.tokenExpireAt ?? null,
       billedSeconds: row.billed_seconds,
+      billingConfirmed: billingConfirmed(live?.live?.status ?? live?.status, live?.live?.billed_seconds ?? live?.billed_seconds),
+      canRetryHangup: canRetryHangup(row.status, row.client_last_seen_at ?? row.created_at, live?.live?.status ?? live?.status),
       creditsCost: row.credits_cost,
       contactId: row.contact_id,
       traceId: row.trace_id,
       hangupReason: row.hangup_reason,
       errorMessage: row.error_message,
-      live: parseJson(row.live_json),
+      live,
       createdAt: toIso(row.created_at),
       startedAt: toIso(row.started_at),
       endedAt: toIso(row.ended_at),
@@ -519,28 +638,25 @@ export function normalizeCallMode(value: string | null | undefined) {
   return String(value || '').toLowerCase() === 'video' ? 'video' : 'audio'
 }
 
-export function buildKnowledgePrompt(title: string | null, uri: string | null, inlineText: string | null) {
-  const parts: string[] = []
-  if (hasText(title)) parts.push(`【知识库】${title!.trim()}`)
-  if (hasText(uri)) parts.push(`来源：${uri!.trim()}`)
-  if (hasText(inlineText)) parts.push(inlineText!.trim())
-  return parts.join('\n').trim()
-}
-
-export function composePersonaPrompt(persona: string, knowledgePrompt: string) {
-  let result = persona.trim()
-  if (hasText(knowledgePrompt)) result += `\n\n【知识库内容】\n${knowledgePrompt.trim()}`
-  return trimToLength(result, MAX_PERSONA_CHARS)
-}
-
-export function composeGreetingInstruction(greetingInstruction: string | null, knowledgePrompt: string) {
-  let base = hasText(greetingInstruction) ? greetingInstruction!.trim() : ''
-  if (!hasText(base) && hasText(knowledgePrompt)) base = knowledgePrompt.trim()
-  return trimToLength(base, MAX_GREETING_CHARS)
+function isOfficialVoice(id: string) {
+  return OFFICIAL_VOICES.some(voice => voice.id.toLowerCase() === id.toLowerCase())
 }
 
 export function isTerminalStatus(status: string) {
   return ['ended', 'failed', 'cancelled', 'closed'].includes(String(status || '').toLowerCase())
+}
+
+function canRetryHangup(status: string, lastSeen: number, reportedStatus?: string | null) {
+  if (reportedStatus && isSignalClosed(String(reportedStatus).toLowerCase())) return false
+  return !isTerminalStatus(status) && (status === 'ending' || lastSeen <= Date.now() - ACTIVE_SESSION_WINDOW_MS)
+}
+
+function billingConfirmed(status: string | null, seconds: unknown) {
+  return isTerminalStatus(status || '') && /^\d+$/.test(String(seconds ?? '').trim())
+}
+
+export function isSignalClosed(status: string) {
+  return isTerminalStatus(status) || status === 'ending' || status === 'unconfirmed'
 }
 
 export function normalizeVoice(value: string | null | undefined) {
@@ -569,25 +685,39 @@ function resolveVoiceCloneAudioUrl(source: string | null, publicBaseUrl: string)
   return trimmed
 }
 
+function voiceDemo(node: any) {
+  return text(node?.demo_audio, node?.demoAudio, node?.voice?.demo_audio, node?.voice?.demoAudio)
+}
+
+function storedVoiceState(state: string) {
+  return state === 'processing' ? 'pending' : state
+}
+
+function voiceState(node: any, fallback = 'active') {
+  if (node?.success === false) return 'failed'
+  const state = text(node?.voice?.state, node?.voice?.status, node?.state, node?.status)?.toLowerCase()
+  if (!state) return fallback
+  if (['active', 'ready', 'success', 'completed', 'succeeded'].includes(state)) return 'active'
+  if (['processing', 'pending', 'queued', 'running'].includes(state)) return 'processing'
+  if (['failed', 'error', 'rejected'].includes(state)) return 'failed'
+  return 'unknown'
+}
+
 function normalizeVoiceList(upstream: any) {
-  const voices: Record<string, any>[] = []
-  const seen = new Set<string>()
-  for (const voice of OFFICIAL_VOICES) {
-    voices.push({ ...voice })
-    seen.add(String(voice.id).toLowerCase())
+  const voices = new Map<string, Record<string, any>>()
+  for (const voice of OFFICIAL_VOICES) voices.set(voice.id.toLowerCase(), { ...voice })
+  for (const node of upstream?.voices ?? []) {
+    const id = text(typeof node?.voice === 'string' ? node.voice : node?.voice?.id, node?.id, node?.name)
+    if (!id) continue
+    const key = id.toLowerCase()
+    const item: Record<string, any> = voices.get(key) || { id, name: text(node.name) || id, source: 'custom' }
+    item.state = voiceState(node)
+    if (node.language && !item.language) item.language = text(node.language)
+    const demo = voiceDemo(node)
+    if (demo) item.demoAudio = demo
+    voices.set(key, item)
   }
-  const upstreamVoices = upstream?.voices
-  if (Array.isArray(upstreamVoices)) {
-    for (const node of upstreamVoices) {
-      const voice = firstText(text(node.voice), text(node.id), text(node.name))
-      if (!hasText(voice) || seen.has(voice.toLowerCase())) continue
-      seen.add(voice.toLowerCase())
-      const item: Record<string, any> = { id: voice, name: voice, source: 'custom', state: 'active' }
-      if (hasText(node.language)) item.language = node.language
-      voices.push(item)
-    }
-  }
-  return voices
+  return [...voices.values()]
 }
 
 function mergeStoredCustomVoices(catalog: Record<string, any>[], storedRows: any[]) {
@@ -595,7 +725,7 @@ function mergeStoredCustomVoices(catalog: Record<string, any>[], storedRows: any
   const seen = new Set<string>()
   for (const row of storedRows) {
     const voiceId = String(row.voice_id || '')
-    if (!hasText(voiceId) || seen.has(voiceId.toLowerCase())) continue
+    if (!hasText(voiceId) || isOfficialVoice(voiceId) || seen.has(voiceId.toLowerCase())) continue
     seen.add(voiceId.toLowerCase())
     const item: Record<string, any> = {
       id: voiceId,
@@ -603,9 +733,10 @@ function mergeStoredCustomVoices(catalog: Record<string, any>[], storedRows: any
       language: '自定义',
       source: 'custom',
     }
-    if (hasText(row.state)) item.state = row.state
+    if (hasText(row.state)) item.state = row.state === 'pending' ? 'processing' : row.state
     if (hasText(row.demo_audio_url)) item.demoAudio = row.demo_audio_url
     if (hasText(row.clone_error)) item.cloneError = row.clone_error
+    if (row.retryUnconfirmed) item.retryUnconfirmed = true
     if (row.created_at) item.createdAt = toIso(row.created_at)
     if (row.last_used_at) item.lastUsedAt = toIso(row.last_used_at)
     merged.push(item)
@@ -633,7 +764,7 @@ async function normalizeImageUriForUpstream(imageUri: string) {
     const config = loadConfig()
     const safe = path.basename(trimmed)
     const file = path.join(config.uploadsDir, safe)
-    if (!fs.existsSync(file)) return trimmed
+    if (!fs.existsSync(file)) throw new ValidationError('形象图片已不存在，请重新选择图片')
     const mime = trimmed.toLowerCase().endsWith('.png')
       ? 'image/png'
       : trimmed.toLowerCase().endsWith('.webp')

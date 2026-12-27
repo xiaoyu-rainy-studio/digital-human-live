@@ -8,6 +8,7 @@ function subscribe(channel, listener) {
 
 contextBridge.exposeInMainWorld('digitalHumanDesktop', {
   invoke: (action, args) => ipcRenderer.invoke('desktop:invoke', action, args),
+  openViduSettings: () => ipcRenderer.invoke('desktop:open-vidu-settings'),
   openSignal: (id, sessionId) => ipcRenderer.invoke('desktop:signal-open', id, sessionId),
   sendSignal: (id, payload) => ipcRenderer.send('desktop:signal-send', id, payload),
   closeSignal: (id) => ipcRenderer.send('desktop:signal-close', id),

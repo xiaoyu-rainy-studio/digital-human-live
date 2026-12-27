@@ -1,8 +1,7 @@
 /**
  * 音色克隆参考音频处理（移植自生产版 boli-mobile utils/voice-clone-audio）：
  * 手机录音机/电脑录音产出的格式不统一（m4a / 3gp / amr / aac 等），而音色克隆只接受
- * 标准音频。这里统一在浏览器内解码，输出单声道 16bit 16kHz WAV，保证任何来源的录音
- * 都能直接上传（60 秒约 1.9MB）。
+ * 标准音频。优先在浏览器内转为单声道 16bit 16kHz WAV（60 秒约 1.9MB）。
  */
 
 export const VOICE_CLONE_MIN_SECONDS = 10
@@ -15,7 +14,7 @@ const SOURCE_MAX_BYTES = 64 * 1024 * 1024
 
 const AUDIO_EXTENSIONS = ['wav', 'mp3', 'm4a', 'aac', 'ogg', 'oga', 'flac', 'amr', '3gp', '3gpp', 'caf', 'opus', 'weba']
 // 浏览器解不了时仍可直传的格式（上游原生支持）
-const PASSTHROUGH_EXTENSIONS = ['wav', 'mp3', 'm4a']
+const PASSTHROUGH_TYPES = new Map([['wav', 'audio/wav'], ['mp3', 'audio/mpeg'], ['m4a', 'audio/mp4']])
 
 type AudioContextCtor = typeof AudioContext
 type OfflineAudioContextCtor = typeof OfflineAudioContext
@@ -59,22 +58,21 @@ function decodeAudioBuffer(file: File): Promise<AudioBuffer> {
   return new Promise((resolve, reject) => {
     let settled = false
     const context = createAudioContext()
-    const succeed = (buffer: AudioBuffer) => {
+    const finish = (buffer?: AudioBuffer) => {
       if (settled) return
       settled = true
+      window.clearTimeout(timer)
       void context.close().catch(() => undefined)
-      resolve(buffer)
+      if (buffer) resolve(buffer)
+      else reject(new Error('音频解码失败'))
     }
-    const fail = () => {
-      if (settled) return
-      settled = true
-      void context.close().catch(() => undefined)
-      reject(new Error('音频解码失败'))
-    }
+    const fail = () => finish()
+    const timer = window.setTimeout(fail, DURATION_READ_TIMEOUT_MS)
     file.arrayBuffer()
       .then(data => {
-        const result = context.decodeAudioData(data, succeed, fail)
-        if (result && typeof result.then === 'function') result.then(succeed, fail)
+        if (settled) return
+        const result = context.decodeAudioData(data, finish, fail)
+        if (result && typeof result.then === 'function') result.then(finish, fail)
       })
       .catch(fail)
   })
@@ -89,6 +87,8 @@ function readAudioDuration(file: File) {
       if (settled) return
       settled = true
       window.clearTimeout(timer)
+      audio.onloadedmetadata = null
+      audio.onerror = null
       audio.removeAttribute('src')
       audio.load()
       URL.revokeObjectURL(url)
@@ -158,55 +158,63 @@ export async function prepareVoiceCloneAudio(
   if (!isSupportedVoiceCloneAudio(file)) {
     throw new Error('请选择一段音频文件（支持 WAV、MP3、M4A、AAC 等）')
   }
-  if (file.size > SOURCE_MAX_BYTES) {
-    throw new Error('参考音频文件过大，请选择 60 秒以内的音频或重新录制')
-  }
-  try {
-    const decoded = await decodeAudioBuffer(file)
+  if (!file.size) throw new Error('参考音频为空，请重新选择文件')
+  if (file.size > SOURCE_MAX_BYTES) throw new Error('原始音频不能超过 64 MB，请裁剪后重试')
+
+  // 先用容器时长排除明显超长的录音，避免把整段音频解码进内存。
+  // 部分录音没有可靠的元数据，临近上限也可能有编码填充，最终以实际解码结果为准。
+  const metadata = await readAudioDuration(file).catch(() => null)
+  const durationError = (seconds: number) =>
+    new Error(`请选择 ${VOICE_CLONE_MIN_SECONDS}～${VOICE_CLONE_MAX_SECONDS} 秒的录音，当前约 ${seconds.toFixed(1)} 秒`)
+  if (metadata != null && metadata > VOICE_CLONE_MAX_SECONDS + 1) throw durationError(metadata)
+  const decoded = await decodeAudioBuffer(file).catch(() => null)
+  const duration = decoded?.duration ?? metadata
+  if (duration == null || !Number.isFinite(duration) || duration <= 0) throw new Error('无法读取参考音频时长')
+  if (duration < VOICE_CLONE_MIN_SECONDS || duration > VOICE_CLONE_MAX_SECONDS) throw durationError(duration)
+
+  let audio: Blob = file
+  if (decoded) {
     onConvert?.()
-    const rendered = await renderMono(decoded, TARGET_SAMPLE_RATE)
-    const blob = encodeWav16(rendered.getChannelData(0), TARGET_SAMPLE_RATE)
-    return {
-      file: new File([blob], `voice-clone-${Date.now()}.wav`, { type: 'audio/wav' }),
-      duration: decoded.duration,
-      converted: true,
-      sourceName: file.name,
+    try {
+      const rendered = await renderMono(decoded, TARGET_SAMPLE_RATE)
+      audio = encodeWav16(rendered.getChannelData(0), TARGET_SAMPLE_RATE)
+    } catch {
+      // 转码失败时只允许直传上游支持的格式。
     }
-  } catch (error) {
-    if (!PASSTHROUGH_EXTENSIONS.includes(audioFileExtension(file))) {
-      throw error instanceof Error && /不支持/.test(error.message)
-        ? error
-        : new Error('这段音频浏览器无法解析，请换一段音频或改用 WAV/MP3 文件')
-    }
-    const duration = await readAudioDuration(file).catch(() => 0)
-    return { file, duration, converted: false, sourceName: file.name }
   }
+  const converted = audio !== file
+  if (!converted) {
+    const type = PASSTHROUGH_TYPES.get(audioFileExtension(file))
+    if (!type) throw new Error('无法转换这段音频，请换用 WAV、MP3 或 M4A 文件')
+    audio = file.slice(0, file.size, type)
+  }
+  if (audio.size > VOICE_CLONE_MAX_BYTES) throw new Error('上传音频不能超过 10 MB，请压缩后重试')
+  return { file: audio, duration, converted, sourceName: file.name }
 }
 
 /** 形象图压缩：最长边 1024px、JPEG，控制 base64 体积便于随创建请求直传上游 */
 export async function compressAvatarImage(file: File, maxSize = 1024): Promise<string> {
-  const dataUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result || ''))
-    reader.onerror = () => reject(new Error('图片读取失败'))
-    reader.readAsDataURL(file)
-  })
-  const image = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const img = new Image()
-    img.onload = () => resolve(img)
-    img.onerror = () => reject(new Error('图片解析失败，请换一张图片'))
-    img.src = dataUrl
-  })
-  const scale = Math.min(1, maxSize / Math.max(image.naturalWidth, image.naturalHeight))
-  const width = Math.max(1, Math.round(image.naturalWidth * scale))
-  const height = Math.max(1, Math.round(image.naturalHeight * scale))
-  const canvas = document.createElement('canvas')
-  canvas.width = width
-  canvas.height = height
-  const context = canvas.getContext('2d')
-  if (!context) return dataUrl
-  context.fillStyle = '#111'
-  context.fillRect(0, 0, width, height)
-  context.drawImage(image, 0, 0, width, height)
-  return canvas.toDataURL('image/jpeg', 0.92)
+  if (!file.size) throw new Error('图片文件为空，请重新选择')
+  const url = URL.createObjectURL(file)
+  try {
+    const image = new Image()
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve()
+      image.onerror = () => reject(new Error('无法解析图片，请检查文件或换一张图片'))
+      image.src = url
+    })
+    if (!image.naturalWidth || !image.naturalHeight) throw new Error('无法读取图片尺寸，请换一张图片')
+    const scale = Math.min(1, maxSize / Math.max(image.naturalWidth, image.naturalHeight))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale))
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale))
+    const context = canvas.getContext('2d')
+    if (!context) throw new Error('无法处理图片，请稍后重试')
+    context.fillStyle = '#111'
+    context.fillRect(0, 0, canvas.width, canvas.height)
+    context.drawImage(image, 0, 0, canvas.width, canvas.height)
+    return canvas.toDataURL('image/jpeg', 0.92)
+  } finally {
+    URL.revokeObjectURL(url)
+  }
 }

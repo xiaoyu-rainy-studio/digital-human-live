@@ -2,7 +2,7 @@ import type { DesktopAction, DesktopSignalEvent } from '../../shared/desktop'
 import { getBootstrap, loadConfig } from './config'
 import { ContactService } from './contact-service'
 import { DEFAULT_USER, openDatabase, type DB } from './db'
-import { LiveService, isTerminalStatus } from './live-service'
+import { LiveService, isSignalClosed } from './live-service'
 import { SessionCleanup } from './cleanup'
 import { SignalBridge } from './signal-bridge'
 import { SignalTicketStore } from './ticket-store'
@@ -30,8 +30,8 @@ export function createDesktopBackend(environment: NodeJS.ProcessEnv, createDatab
   const config = loadConfig({ ...environment, ACCESS_TOKEN: '' })
   const db = openDatabase(createDatabase)
   const live = new LiveService(db, new SignalTicketStore(db))
-  const contacts = new ContactService(db)
-  const signal = new SignalBridge(null, live)
+  const contacts = new ContactService(db, (userId, contactId) => live.isStartingCall(userId, contactId))
+  const signal = new SignalBridge(null, live, contacts)
   const cleanup = new SessionCleanup(db, live)
   cleanup.start()
 
@@ -39,6 +39,7 @@ export function createDesktopBackend(environment: NodeJS.ProcessEnv, createDatab
     || (config.publicBaseUrl && `${config.publicBaseUrl}/api/upload/audio`)
   const uploadToken = environment.DHL_AUDIO_UPLOAD_TOKEN?.trim()
   const user = DEFAULT_USER
+  let rendererVersion = 0
   let active: { id: string; sessionId: string; send(payload: string): void; close(): void } | undefined
 
   async function uploadAudio(data: unknown, mediaType: unknown) {
@@ -62,15 +63,23 @@ export function createDesktopBackend(environment: NodeJS.ProcessEnv, createDatab
 
   const actions: Record<DesktopAction, (...args: unknown[]) => unknown> = {
     bootstrap: () => ({ ...getBootstrap(config), cloneEnabled: Boolean(uploadEndpoint) }),
-    createSession: (body: unknown) => live.createSession(user, inputBody(body)),
+    createSession: async (body: unknown) => {
+      const version = rendererVersion
+      const created = await signal.createSession(user, inputBody(body))
+      if (version !== rendererVersion) {
+        await signal.hangup(user, created.sessionId, 'client_disconnected')
+        throw new Error('通话窗口已关闭')
+      }
+      return created
+    },
     getSession: (id: unknown, sync: unknown) => live.getSession(user, identifier(id), sync === true),
-    listSessions: (count: unknown) => live.listSessions(user, limit(count, 20)),
+    listSessions: (count, summary, before) => live.listSessions(user, limit(count, 20), summary === true,
+      before == null ? undefined : identifier(before)),
     heartbeat: (id: unknown, networkType: unknown) => live.heartbeat(user, identifier(id), typeof networkType === 'string' ? networkType : ''),
-    hangup: (id: unknown, reason: unknown) => {
+    hangup: (id: unknown, reason: unknown, retry: unknown) => {
       const sessionId = identifier(id)
       const why = typeof reason === 'string' ? reason.slice(0, 128) : 'user_end'
-      signal.sendHangup(sessionId, why)
-      return live.hangup(user, sessionId, why)
+      return signal.hangup(user, sessionId, why, retry === true)
     },
     listVoices: () => live.listVoices(user),
     uploadAudio,
@@ -80,7 +89,12 @@ export function createDesktopBackend(environment: NodeJS.ProcessEnv, createDatab
     createContact: (body: unknown) => contacts.createContact(user, inputBody(body)),
     updateContact: (id: unknown, body: unknown) => contacts.updateContact(user, identifier(id), inputBody(body)),
     deleteContact: (id: unknown) => contacts.deleteContact(user, identifier(id)),
-    listMessages: (id: unknown, count: unknown) => contacts.listMessages(user, identifier(id), limit(count, 60)),
+    listMessages: (id, count, page) => {
+      const scoped = page && typeof page === 'object' ? inputBody(page) : undefined
+      const before = scoped ? scoped.before : page
+      return contacts.listMessages(user, identifier(id), limit(count, 60),
+        before == null ? undefined : identifier(before), scoped ? identifier(scoped.sessionId) : undefined)
+    },
     sendMessage: (id: unknown, content: unknown) => contacts.sendMessage(user, identifier(id), { content }),
     appendCallHistory: (id: unknown, body: unknown) => contacts.appendCallHistory(user, identifier(id), inputBody(body)),
   }
@@ -95,7 +109,7 @@ export function createDesktopBackend(environment: NodeJS.ProcessEnv, createDatab
     openSignal(id: unknown, sessionId: unknown, emit: (event: DesktopSignalEvent) => void) {
       const connectionId = identifier(id)
       const session = live.requireSession(user, identifier(sessionId))
-      if (!session.liveId || isTerminalStatus(session.status)) throw new Error('实时会话已关闭')
+      if (!session.liveId || isSignalClosed(session.status)) throw new Error('实时会话已关闭')
       active?.close()
       let onMessage: (payload: string) => void
       let onClose: () => void
@@ -119,7 +133,7 @@ export function createDesktopBackend(environment: NodeJS.ProcessEnv, createDatab
         },
         onMessage: listener => { onMessage = listener },
         onClose: listener => { onClose = listener },
-      })
+      }, Boolean(session.contactId))
     },
     sendSignal(id: unknown, payload: unknown) {
       if (active && active.id === id && typeof payload === 'string' && Buffer.byteLength(payload) <= MAX_SIGNAL_BYTES) {
@@ -129,12 +143,17 @@ export function createDesktopBackend(environment: NodeJS.ProcessEnv, createDatab
     closeSignal(id: unknown) {
       if (active && active.id === id) active.close()
     },
+    disconnectRenderer() {
+      rendererVersion++
+      active?.close()
+    },
     setViduApiKey(key: string) {
       config.upstream.apiKey = key
     },
     close() {
       cleanup.stop()
       if (!active) return
+      live.beginHangup(user, active.sessionId, 'user_end')
       signal.sendHangup(active.sessionId, 'user_end')
       active.close()
     },
