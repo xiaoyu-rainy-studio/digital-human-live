@@ -22,8 +22,8 @@ function main() {
   const db = openDatabase(file => new Database(file))
 
   const tickets = new SignalTicketStore(db)
-  const liveService = new LiveService(db, tickets)
-  const contactService = new ContactService(db, (userId, contactId) => liveService.isStartingCall(userId, contactId))
+  const contactService = new ContactService(db)
+  const liveService = new LiveService(db, tickets, contactService)
   const bridge = new SignalBridge(new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 }), liveService, contactService)
 
   const app = express()

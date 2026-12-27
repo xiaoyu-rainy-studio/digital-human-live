@@ -12,6 +12,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   transcript: [session: LiveSession]
+  'contact-synced': []
   'local-transcript': [sessionId: string, messages: LiveContactMessage[]]
   cleared: [sessionId: string]
   'use-contact': [contact: LiveContact, mode: LiveCallMode]
@@ -121,6 +122,7 @@ async function sync(id: string, retry = false) {
     if (entry) {
       const { status, billedSeconds, billingConfirmed, canRetryHangup, hangupReason, errorMessage } = result
       Object.assign(entry, { status, billedSeconds, billingConfirmed, canRetryHangup, hangupReason, errorMessage })
+      if (entry.contactId && result.syncSucceeded && isEnded(status)) emit('contact-synced')
     }
     if (id === expandedId.value) {
       syncNotice.value = !isEnded(result.status)

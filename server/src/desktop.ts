@@ -29,8 +29,8 @@ function limit(value: unknown, fallback: number) {
 export function createDesktopBackend(environment: NodeJS.ProcessEnv, createDatabase: (file: string) => DB) {
   const config = loadConfig({ ...environment, ACCESS_TOKEN: '' })
   const db = openDatabase(createDatabase)
-  const live = new LiveService(db, new SignalTicketStore(db))
-  const contacts = new ContactService(db, (userId, contactId) => live.isStartingCall(userId, contactId))
+  const contacts = new ContactService(db)
+  const live = new LiveService(db, new SignalTicketStore(db), contacts)
   const signal = new SignalBridge(null, live, contacts)
   const cleanup = new SessionCleanup(db, live)
   cleanup.start()
@@ -88,7 +88,7 @@ export function createDesktopBackend(environment: NodeJS.ProcessEnv, createDatab
     getContact: (id: unknown) => contacts.requireContact(user, identifier(id)),
     createContact: (body: unknown) => contacts.createContact(user, inputBody(body)),
     updateContact: (id: unknown, body: unknown) => contacts.updateContact(user, identifier(id), inputBody(body)),
-    deleteContact: (id: unknown) => contacts.deleteContact(user, identifier(id)),
+    deleteContact: (id: unknown) => signal.deleteContact(user, identifier(id)),
     listMessages: (id, count, page) => {
       const scoped = page && typeof page === 'object' ? inputBody(page) : undefined
       const before = scoped ? scoped.before : page

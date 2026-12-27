@@ -64,15 +64,16 @@ watch(() => form.value.contactId, () => {
     <fieldset class="call-settings" :disabled="live.inCall.value">
       <div v-if="form.contactId" class="notice">
         <div class="card-row">
-          <span class="card-main">对话将实时保存至「{{ contactName || '所选联系人' }}」</span>
+          <span v-if="live.contactMissing.value" class="card-main" role="alert">找不到联系人「{{ contactName }}」，已保留当前设置。</span>
+          <span v-else class="card-main">对话将实时保存至「{{ contactName || '所选联系人' }}」</span>
           <button class="btn small ghost" title="保留当前设置，不再自动保存到该联系人" @click="form.contactId = ''">解除关联</button>
         </div>
-        <div v-if="modified && !live.inCall.value" class="profile-actions">
+        <div v-if="modified && !live.inCall.value && !live.contactMissing.value" class="profile-actions">
           <span>{{ longKnowledge ? '档案知识库最多 30000 字' : '档案尚未更新' }}</span>
           <button class="link-btn" :disabled="!canUpdate" @click="emit('update-profile')">{{ saving ? '更新中…' : '更新联系人' }}</button>
           <button class="btn small ghost" :disabled="saving" @click="emit('restore-profile')">恢复档案</button>
         </div>
-        <div v-if="profileNotice" role="status">{{ profileNotice }}</div>
+        <div v-if="profileNotice && !live.contactMissing.value" role="status">{{ profileNotice }}</div>
       </div>
       <div class="field">
         <div class="field-label">通话模式</div>

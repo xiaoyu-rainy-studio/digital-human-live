@@ -83,6 +83,42 @@ async function openLatestHistory(page) {
   await page.locator('.history-row').first().click()
 }
 
+async function checkTranscriptExport(page, scope, sessionId, expected) {
+  // 只捕获界面交给下载链接的文件，不弹出系统对话框，也不写入下载目录。
+  await page.evaluate(() => {
+    const create = URL.createObjectURL
+    const click = HTMLAnchorElement.prototype.click
+    const files = new Map()
+    URL.createObjectURL = function (file) {
+      const url = create.call(URL, file)
+      files.set(url, file)
+      return url
+    }
+    HTMLAnchorElement.prototype.click = function () {
+      if (!this.download.endsWith('.txt')) return click.call(this)
+      window.exportedTranscript = { name: this.download, file: files.get(this.href) }
+    }
+    window.restoreDownload = () => {
+      URL.createObjectURL = create
+      HTMLAnchorElement.prototype.click = click
+      delete window.exportedTranscript
+      delete window.restoreDownload
+    }
+  })
+  try {
+    await scope.getByRole('button', { name: '导出 TXT' }).click()
+    await scope.getByText('已请求下载', { exact: true }).waitFor()
+    const output = await page.evaluate(async () => {
+      const { name, file } = window.exportedTranscript
+      return { name, text: await file.text() }
+    })
+    assert.equal(output.name, `通话转写-${sessionId}.txt`)
+    assert.equal(output.text, expected.join('\r\n'))
+  } finally {
+    await page.evaluate(() => window.restoreDownload())
+  }
+}
+
 async function launchInstalledApp() {
   const app = await electron.launch({
     executablePath: process.env.DHL_INSTALLED_EXE,
@@ -259,9 +295,26 @@ try {
     assert.equal(await transcript.getByRole('textbox').count(), 0)
     await transcript.getByRole('button', { name: '关闭' }).click()
 
+    // 超过一页时导出整通，保持同毫秒消息的顺序，不混入其他通话或摘要。
+    const [bound] = await page.evaluate(() => window.digitalHumanDesktop.invoke('listSessions', [1, true]))
+    const extraLines = await page.evaluate(async ({ contactId, sessionId }) => {
+      const at = Date.now()
+      const messages = Array.from({ length: 103 }, (_, i) => ({
+        id: `${sessionId}:a:export-${i}`, role: 'avatar', content: `连续转写 ${i}`, at,
+      }))
+      await window.digitalHumanDesktop.invoke('appendCallHistory', [contactId, { sessionId, recovery: true, messages }])
+      return messages.map(item => `[数字人] ${item.content}`)
+    }, bound)
+    await page.getByRole('button', { name: '查看本次转写' }).click()
+    await transcript.getByText('已加载 50 条').waitFor()
+    await checkTranscriptExport(page, transcript, bound.sessionId, [
+      `[我] ${exitText}`, `[数字人] ${exitReply}`, '[数字人] 重启后补存的消息', ...extraLines,
+    ])
+    assert.equal(await transcript.locator('.chat-msg').count(), 50)
+    await transcript.getByRole('button', { name: '关闭' }).click()
+
     // 载入历史中的联系人只填表，不应产生新通话。
     await installMockRtc(page)
-    const [bound] = await page.evaluate(() => window.digitalHumanDesktop.invoke('listSessions', [1, true]))
     const readBoundMessages = () => page.evaluate(id => window.digitalHumanDesktop.invoke('listMessages', [id, 50]), bound.contactId)
     const before = await readBoundMessages()
     const callsBefore = createdCalls
@@ -270,6 +323,25 @@ try {
     await page.getByText('已载入形象图片', { exact: true }).waitFor()
     assert.equal(await page.locator('.status-pill').getAttribute('data-state'), 'idle')
     assert.equal(createdCalls, callsBefore)
+
+    // 仅填写开场白也属于临时输入，取消载入后原设置不变。
+    await page.locator('.call-settings summary').click()
+    const greeting = page.getByLabel('开场白指令')
+    await greeting.fill('先问我今天过得怎么样')
+    await openLatestHistory(page)
+    await page.evaluate(() => {
+      const confirm = window.confirm
+      window.confirm = message => {
+        window.confirm = confirm
+        window.draftWarning = message
+        return false
+      }
+    })
+    await page.getByRole('button', { name: '带入通话设置' }).click()
+    await page.waitForFunction(() => window.draftWarning?.includes('临时修改'))
+    await page.getByRole('button', { name: '通话', exact: true }).click()
+    assert.equal(await greeting.inputValue(), '先问我今天过得怎么样')
+    await greeting.fill('')
 
     // 解除关联后重新拨号，收到双方文字就直接刷新页面。
     await page.getByRole('button', { name: '解除关联' }).click()
@@ -289,8 +361,9 @@ try {
     await local.getByText(localReply, { exact: true }).waitFor()
     assert.deepEqual(await local.locator('.chat-msg').allTextContents(), [localText, localReply])
     assert.equal(await local.getByRole('textbox').count(), 0)
-    await local.getByRole('button', { name: '关闭' }).click()
     const [unbound] = await page.evaluate(() => window.digitalHumanDesktop.invoke('listSessions', [1, true]))
+    await checkTranscriptExport(page, local, unbound.sessionId, [`[我] ${localText}`, `[数字人] ${localReply}`])
+    await local.getByRole('button', { name: '关闭' }).click()
     assert.equal(unbound.contactId, null)
     assert.equal(unbound.hasTranscript, false)
     assert.deepEqual(await readBoundMessages(), before)

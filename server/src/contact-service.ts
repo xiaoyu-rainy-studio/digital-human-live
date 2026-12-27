@@ -3,7 +3,7 @@ import { imageIssue } from '../../shared/call-input'
 import { validTranscriptId } from '../../shared/transcript'
 import { loadConfig } from './config'
 import type { DB } from './db'
-import { ACTIVE_SESSION_WINDOW_MS, isSignalClosed, ValidationError } from './live-service'
+import { ACTIVE_SESSION_WINDOW_MS, isTerminalStatus, ValidationError } from './live-service'
 
 const MAX_HISTORY_MESSAGES = 24
 const MAX_REPLY_TOKENS = 900
@@ -28,10 +28,7 @@ interface BoundCall {
 }
 
 export class ContactService {
-  constructor(
-    private db: DB,
-    private isStartingCall: (userId: string, contactId: string) => boolean,
-  ) {}
+  constructor(private db: DB) {}
 
   listContacts(userId: string) {
     const rows = this.db
@@ -141,7 +138,6 @@ export class ContactService {
   }
 
   deleteContact(userId: string, contactId: string) {
-    if (this.isStartingCall(userId, contactId)) throw new ValidationError('该联系人正在拨号，请先取消或挂断再删除')
     return this.transaction(() => {
       this.requireContact(userId, contactId)
       // 另一窗口没有本页的通话状态，也不能在转写落库期间删除同一联系人。
@@ -230,6 +226,24 @@ export class ContactService {
     })
   }
 
+  // 进程可能在正文提交后、信令关闭前退出。仅检查缺少摘要的本次会话，
+  // 通过首条正文的事件 ID 区分桥接转写和已有独立摘要的旧版整段上传。
+  recoverCallSummary(sessionId: string) {
+    const call = this.db.prepare(
+      `SELECT s.user_id AS userId, s.contact_id AS contactId, s.call_mode AS callMode,
+              m.source_event_id AS eventId, m.role
+       FROM live_sessions s JOIN contact_messages m
+         ON m.session_id = s.id AND m.contact_id = s.contact_id AND m.user_id = s.user_id
+       WHERE s.id = ? AND m.role IN ('user', 'assistant')
+         AND NOT EXISTS (SELECT 1 FROM contact_messages WHERE id = ?)
+       ORDER BY m.rowid LIMIT 1`,
+    ).get(sessionId, `call-summary:${sessionId}`) as {
+      userId: string; contactId: string; callMode: string; eventId: string | null; role: string
+    } | undefined
+    if (!call || !validTranscriptId(sessionId, call.role === 'user' ? 'user' : 'avatar', call.eventId)) return
+    this.finishCallHistory(call.userId, call.contactId, sessionId, call.callMode)
+  }
+
   private requireBoundCall(userId: string, contactId: string, sessionId: string): BoundCall {
     const call = this.db.prepare(
       `SELECT s.user_id AS userId, s.contact_id AS contactId, s.id AS sessionId, s.call_mode AS callMode, s.status,
@@ -265,7 +279,7 @@ export class ContactService {
     const id = `call-summary:${sessionId}`
     const existing = this.db.prepare('SELECT content FROM contact_messages WHERE id = ?').get(id) as { content: string } | undefined
     // 在线补交只保存正文。信令桥主动收尾可能比会话状态同步更早。
-    if (finishedMode === undefined && !existing && !isSignalClosed(call.status)) return ''
+    if (finishedMode === undefined && !existing && !isTerminalStatus(call.status)) return ''
     const { count, lastAt } = this.db.prepare(
       `SELECT COUNT(*) AS count, MAX(created_at) AS lastAt FROM contact_messages
        WHERE session_id = ? AND contact_id = ? AND user_id = ? AND role IN ('user', 'assistant')`,
@@ -280,13 +294,14 @@ export class ContactService {
       `INSERT OR REPLACE INTO contact_messages (id, contact_id, user_id, role, content, model, session_id, created_at)
        VALUES (?, ?, ?, 'system', ?, 'vidu-s1-live', ?, ?)`,
     ).run(id, contactId, userId, summary, sessionId, lastAt)
-    // 补存旧通话时不覆盖更新的聊天预览，也不按重试时间把联系人移到最前。
+    // 比较时排除刚重写的摘要，避免覆盖与最后一条转写同毫秒、但稍后写入的聊天。
     this.db.prepare(
       `UPDATE contacts SET last_message = ?, updated_at = MAX(updated_at, ?)
        WHERE id = ? AND user_id = ? AND ? = (
-         SELECT id FROM contact_messages WHERE contact_id = ? AND user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1
+         SELECT session_id FROM contact_messages WHERE contact_id = ? AND user_id = ? AND id <> ?
+         ORDER BY created_at DESC, rowid DESC LIMIT 1
        )`,
-    ).run(summary, lastAt, contactId, userId, id, contactId, userId)
+    ).run(summary, lastAt, contactId, userId, sessionId, contactId, userId, id)
     return summary
   }
 

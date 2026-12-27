@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { stateText, type useLiveSession } from '../composables/useLiveSession'
+import TranscriptActions from './TranscriptActions.vue'
 
 const props = defineProps<{ live: ReturnType<typeof useLiveSession>; contactName?: string }>()
 const emit = defineEmits<{ configure: [] }>()
@@ -16,25 +17,11 @@ const inCall = props.live.inCall
 const state = props.live.state
 const connected = computed(() => state.value === 'ready')
 const nameAtStart = ref('')
-const copyStatus = ref('')
 const identity = computed(() => props.contactName || props.live.form.voice || '数字人')
 const hasDialogue = computed(() => props.live.transcripts.value.some(item => item.role !== 'system'))
 const lastTitle = computed(() => {
   return ['上次通话', nameAtStart.value].filter(Boolean).join(' · ')
 })
-
-async function copyDialogue() {
-  const items = props.live.transcripts.value
-  const text = items.filter(item => item.role !== 'system')
-    .map(item => `[${item.role === 'user' ? '我' : '数字人'}] ${item.text}`).join('\n')
-  if (!text) return
-  try {
-    await navigator.clipboard.writeText(text)
-    if (items === props.live.transcripts.value) copyStatus.value = '已复制'
-  } catch {
-    if (items === props.live.transcripts.value) copyStatus.value = '请选中文字手动复制'
-  }
-}
 
 watch(() => props.live.transcripts.value.length, count => {
   if (!count) followLatest.value = true
@@ -70,7 +57,6 @@ const duration = computed(() => {
 function startCall() {
   if (!props.live.canStart.value) return
   nameAtStart.value = identity.value
-  copyStatus.value = ''
   textDraft.value = ''
   void props.live.start(remoteVideo.value, localVideo.value)
 }
@@ -117,7 +103,8 @@ defineExpose({ startCall, scrollIntoView: () => stage.value?.scrollIntoView({ bl
     <div v-if="live.transcripts.value.length" class="transcript-panel">
       <div v-if="!inCall" class="transcript-title">
         <span class="card-main" :title="lastTitle">{{ lastTitle }}</span>
-        <button v-if="hasDialogue" class="link-btn" aria-live="polite" @click="copyDialogue">{{ copyStatus || '复制本次转写' }}</button>
+        <TranscriptActions v-if="hasDialogue && live.session.value"
+          :session-id="live.session.value.sessionId" :items="live.transcripts.value" />
       </div>
       <div ref="transcriptBox" class="transcript" role="log" aria-label="实时转写与通话状态" @scroll="trackScroll">
         <div v-for="item in live.transcripts.value" :key="item.id" class="tr-line" :data-role="item.role">

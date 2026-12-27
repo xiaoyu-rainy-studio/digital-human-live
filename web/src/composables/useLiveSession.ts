@@ -76,6 +76,7 @@ export function useLiveSession(options: SessionOptions) {
   const imageBusy = ref(false)
   const imageInvalid = ref(false)
   const imagePreview = ref('')
+  const contactMissing = ref(false)
   const creating = ref(false)
   const connectionLost = ref(false)
   let uncertainEnd = false
@@ -100,6 +101,7 @@ export function useLiveSession(options: SessionOptions) {
   const invalidImage = computed(() => imageIssue(form.imageUri))
   const startIssue = computed(() => {
     if (creating.value) return '上一次拨号仍在取消中，请稍候'
+    if (form.contactId && contactMissing.value) return '请先解除关联或选择其他联系人'
     if (!options.providerConfigured()) return '请先完成通话服务配置'
     if (imageBusy.value) return '正在处理形象图片…'
     const image = form.imageUri.trim()
@@ -509,7 +511,7 @@ export function useLiveSession(options: SessionOptions) {
 
   return {
     form, state, errorText, session, wsReady, rtcReady, micEnabled, cameraEnabled, micBusy, cameraBusy, connectionLost,
-    imageBusy, imageInvalid, imagePreview, prompt,
+    imageBusy, imageInvalid, imagePreview, contactMissing, prompt,
     transcripts, voiceOptions, voiceCatalogError, voiceLoading, canStart, startIssue, canInteract, inCall, sendingText,
     loadVoiceOptions, cloneVoice, start, sendText, interrupt, hangup, toggleDevice, resetStatus,
   }
