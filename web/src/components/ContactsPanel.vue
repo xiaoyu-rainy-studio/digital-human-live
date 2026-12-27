@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { imageIssue } from '../../../shared/call-input'
 import type { useLiveSession } from '../composables/useLiveSession'
 import { liveApi } from '../api/live'
@@ -15,6 +15,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'updated', contact: LiveContact): void
+  (e: 'contact-missing'): void
   (e: 'open-chat', contact: LiveContact): void
   (e: 'contact-deleted', id: string): void
   (e: 'use-for-call', contact: LiveContact, keepGreeting?: boolean): void
@@ -53,11 +54,13 @@ const canSave = computed(() => !!editorForm.value.name.trim() && !knowledgeTooLo
   && !avatarBusy.value && !avatarInvalid.value && !saving.value)
 
 let listRequest = 0
+onBeforeUnmount(() => { listRequest++ })
 
 watch(() => props.version, refresh, { immediate: true })
 
 async function refresh() {
   const request = ++listRequest
+  const linkedId = props.live.form.contactId
   loading.value = true
   listError.value = ''
   try {
@@ -65,8 +68,11 @@ async function refresh() {
     if (request !== listRequest) return
     list.value = contacts
     if (contacts.length < 2) search.value = ''
-    const linked = contacts.find(contact => contact.id === props.live.form.contactId)
+    // 列表返回前可能已从历史带入另一个联系人，旧列表不能更新新档案或判定其丢失。
+    if (!linkedId || linkedId !== props.live.form.contactId) return
+    const linked = contacts.find(contact => contact.id === linkedId)
     if (linked) emit('updated', linked)
+    else if (!props.live.inCall.value) emit('contact-missing')
   } catch (error: any) {
     if (request === listRequest) listError.value = error?.message || '联系人加载失败'
   } finally {
@@ -188,7 +194,10 @@ function initial(contact: LiveContact) {
   <div>
     <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px">
       <div class="field-label" style="margin: 0">数字人联系人（{{ list.length }}）</div>
-      <button class="btn small primary" @click="openEditor()">＋ 新建</button>
+      <div class="card-actions">
+        <button class="btn small" :disabled="loading" @click="refresh">{{ loading ? '刷新中…' : '刷新' }}</button>
+        <button class="btn small primary" @click="openEditor()">＋ 新建</button>
+      </div>
     </div>
     <p style="color: var(--text-faint); font-size: 12px; line-height: 1.6; margin: 0 0 12px">
       {{ live.inCall.value ? '通话结束后可以切换联系人。' : '点「通话」将联系人的形象、人设、音色和知识库带入通话设置。' }}

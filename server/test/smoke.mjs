@@ -23,6 +23,7 @@ const SERVER_PORT = 9402
 const MOCK_KEY = 'mock-vidu-key'
 let MOCK_LIVE_ID = ''
 let lastAvatar
+let mockLiveStatus = 'ended'
 let mockBilledSeconds = 42
 let beforeCreateReply
 let delayedVoiceState
@@ -96,7 +97,7 @@ async function startMock() {
         res.end(JSON.stringify({
           live: {
             id: liveId,
-            status: 'ended',
+            status: mockLiveStatus,
             billed_seconds: mockBilledSeconds,
             credits_cost: '4.20',
             hangup_reason: 'user_end',
@@ -429,6 +430,14 @@ async function main() {
     const mismatch = await api(`/api/live/contacts/${another.envelope.data.id}/messages?before=${tail[0].id}`)
     assert('拒绝跨联系人使用分页位置', mismatch.status === 400)
 
+    const legacy = await api(`${contactUrl}/call-history`, {
+      body: { sessionId: nextId, messages: [{ id: 'tr_legacy', role: 'user', content: '旧版整段上传' }] },
+    })
+    await api(`/api/live/sessions/${nextId}?sync=true`)
+    const legacyTail = (await api(`${contactUrl}/messages?limit=2`)).envelope.data
+    assert('同步旧版关联通话不会另建桥接摘要', legacy.envelope.data.saved === 1 &&
+      legacyTail[0]?.content === '旧版整段上传' && legacyTail[1]?.role === 'system')
+
     // 模拟网页只收到转写便关页，全程不由页面提交完整转写或调用挂断接口。
     const bound = (await api('/api/live/sessions', {
       body: { persona: '关页保留转写', imageUri: tinyPng, contactId, enableTranscription: true },
@@ -451,6 +460,13 @@ async function main() {
       during[0].content === content && during[1].content === received.payload.text)
     const protectedContact = await api(contactUrl, { method: 'DELETE' })
     assert('其他窗口不能在通话中删除联系人', protectedContact.status === 400)
+    // 让数据库中的状态不再触发心跳保护，单独验证活跃的信令连接。
+    mockLiveStatus = 'unconfirmed'
+    const uncertain = await api(`/api/live/sessions/${bound.sessionId}?sync=true`)
+    mockLiveStatus = 'ended'
+    const stillConnected = await api(contactUrl, { method: 'DELETE' })
+    assert('数据库状态待核实但信令仍活跃时禁止删除', uncertain.envelope.data.status === 'unconfirmed' &&
+      stillConnected.status === 400)
     const closed = once(client, 'close')
     client.close()
     await closed
@@ -473,6 +489,34 @@ async function main() {
     const badRead = await api(`${wrongContact}/messages?sessionId=${bound.sessionId}`)
     const badWrite = await api(`${wrongContact}/call-history`, { body: replay })
     assert('拒绝跨联系人读取和补存通话转写', badRead.status === 400 && badWrite.status === 400)
+    const removed = await api(contactUrl, { method: 'DELETE' })
+    assert('信令正常收尾后可以删除联系人', removed.envelope?.data?.deleted === true)
+
+    // 构造服务异常退出后仅有正文、没有内存中信令桥或关闭回调的持久化状态。
+    const interruptedCall = (await api('/api/live/sessions', {
+      body: { persona: '恢复摘要', imageUri: tinyPng, contactId: another.envelope.data.id, callMode: 'video' },
+    })).envelope.data
+    const interruptedId = interruptedCall.sessionId
+    const syncPath = `/api/live/sessions/${interruptedId}?sync=true`
+    mockLiveStatus = 'unconfirmed'
+    await api(syncPath)
+    const partial = await api(`${wrongContact}/call-history`, {
+      body: { sessionId: interruptedId, recovery: true, messages: [
+        { id: `${interruptedId}:r:first`, role: 'user', content: '已落库的正文', at: Date.now() },
+      ] },
+    })
+    const pendingRows = (await api(`${wrongContact}/messages`)).envelope.data
+    assert('待核实的通话仅保存正文，不提前生成结束摘要', partial.envelope.data.saved === 1 &&
+      !pendingRows.some(item => item.role === 'system'))
+    const laterChat = await api(`${wrongContact}/messages`, { body: { content: '较新的文字聊天' } })
+    mockLiveStatus = 'ended'
+    await api(syncPath)
+    await api(syncPath)
+    const recovered = (await api(`${wrongContact}/messages`)).envelope.data.filter(item => item.role === 'system')
+    const preview = (await api(wrongContact)).envelope.data.lastMessage
+    assert('同步到终态后只恢复一次摘要，并保留较新的聊天预览', recovered.length === 1 &&
+      recovered[0].id === `call-summary:${interruptedId}` && recovered[0].content === '视频通话已结束，已保存 1 条对话记录' &&
+      preview === laterChat.envelope.data.content)
 
     const badClone = await api('/api/live/voices/clone', { body: { audioUrl: 'data:image/png;base64,xxx', voice: 'bad' } })
     assert('克隆参数校验（data: 拒绝）', badClone.status === 400, badClone.envelope?.message || '')

@@ -2,6 +2,7 @@
 import { computed, nextTick, reactive, ref, shallowRef, watch } from 'vue'
 import { liveApi } from '../api/live'
 import type { LiveContact, LiveContactMessage } from '../types'
+import TranscriptActions from './TranscriptActions.vue'
 
 const props = defineProps<{ version: number; chatEnabled: boolean }>()
 const emit = defineEmits<{ sent: [contactId: string, reply: LiveContactMessage] }>()
@@ -207,6 +208,8 @@ async function sendChat(event?: KeyboardEvent) {
         </div>
         <div v-if="!chatMessages.length && !chatLoading && !chatError" class="empty">还没有对话记录</div>
       </div>
+      <TranscriptActions v-if="transcriptId && chatMessages.length" class="history-actions"
+        :session-id="transcriptId" :items="localMessages" :contact-id="chatContact.id" :version="version" />
       <template v-if="canChat && draft">
         <div v-if="draft.error" class="field-error" role="alert">{{ draft.error }}</div>
         <div class="text-input" style="margin-top: 12px">
@@ -223,6 +226,7 @@ async function sendChat(event?: KeyboardEvent) {
 <style scoped>
 .history-nav { min-height: 30px; flex-wrap: wrap; gap: 6px; }
 .history-nav [aria-disabled="true"] { opacity: 0.5; cursor: wait; }
+.history-actions { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 8px; }
 .chat-box { position: relative; overflow-anchor: none; }
 .chat-box:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chat-msg { flex: none; white-space: pre-wrap; overflow-wrap: anywhere; }

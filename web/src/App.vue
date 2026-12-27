@@ -168,6 +168,7 @@ function profile(contact: LiveContact) {
 }
 
 const profileKeys = ['persona', 'imageUri', 'voice', 'knowledgeTitle', 'knowledgeUri', 'knowledgeText'] as const
+const initialForm = { ...live.form }
 const profileChanges = computed(() => {
   const contact = selectedContact.value
   if (!contact) return
@@ -182,12 +183,25 @@ const profileChanges = computed(() => {
 
 watch(profileChanges, () => { profileNotice.value = '' }, { flush: 'sync' })
 
+function wouldReplaceDraft(incoming: ReturnType<typeof profile>) {
+  // 开场白只属于通话页。解除关联或档案已找不到时，也要保护保留在表单里的资料。
+  if (live.form.greetingInstruction?.trim()) return true
+  const current = selectedContact.value
+  const baseline = current && !live.contactMissing.value ? profile(current) : initialForm
+  return profileKeys.some(key => {
+    const value = live.form[key]?.trim() || ''
+    return value !== (baseline[key] || '') && value !== incoming[key]
+  })
+}
+
 function useContactForCall(contact: LiveContact, keepGreeting = false, mode?: LiveCallMode) {
   if (live.inCall.value) return
-  if (profileChanges.value && !keepGreeting && !window.confirm('载入联系人档案会覆盖通话页的临时修改，确定继续吗？')) return
+  const incoming = profile(contact)
+  if (!keepGreeting && wouldReplaceDraft(incoming) && !window.confirm('载入联系人档案会覆盖通话页的临时修改，确定继续吗？')) return
   linked.value = contact
+  live.contactMissing.value = false
   profileNotice.value = ''
-  Object.assign(live.form, profile(contact), {
+  Object.assign(live.form, incoming, {
     contactId: contact.id,
     callMode: mode || live.form.callMode,
     greetingInstruction: keepGreeting ? live.form.greetingInstruction : '',
@@ -199,6 +213,7 @@ let deferredProfile: LiveContact | undefined
 function contactUpdated(contact: LiveContact) {
   const previous = selectedContact.value
   if (!previous || previous.id !== contact.id) return
+  live.contactMissing.value = false
   if (live.inCall.value) {
     deferredProfile = contact
     return
@@ -240,6 +255,7 @@ function restoreProfile() {
 
 watch(() => live.form.contactId, id => {
   profileNotice.value = ''
+  live.contactMissing.value = false
   if (!id) linked.value = undefined
   live.resetStatus()
 })
@@ -329,12 +345,13 @@ watch(live.inCall, async active => {
             <ContactsPanel
               v-if="contactsOpened" v-show="tab === 'contacts'" ref="contactsPanel" :live="live"
               :version="contactsVersion" :chat-enabled="bootstrap.chatEnabled"
-              @updated="contactUpdated" @contact-deleted="contactDeleted"
+              @updated="contactUpdated" @contact-deleted="contactDeleted" @contact-missing="live.contactMissing.value = true"
               @open-chat="contact => conversation?.openChat(contact)"
               @use-for-call="useContactForCall"
             />
             <HistoryPanel v-if="tab === 'history'" :version="historyVersion" :local="local" :in-call="live.inCall.value"
               @transcript="showTranscript"
+              @contact-synced="contactsVersion++"
               @local-transcript="(id, messages) => conversation?.openLocal(id, messages)"
               @cleared="clearLocalTranscript"
               @use-contact="(contact, mode) => useContactForCall(contact, false, mode)"

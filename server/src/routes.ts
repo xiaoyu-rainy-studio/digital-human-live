@@ -107,7 +107,7 @@ export function buildRoutes(liveService: LiveService, contactService: ContactSer
   router.post('/api/live/contacts', wrap(async (req) => contactService.createContact(req.userId, req.body || {})))
   router.get('/api/live/contacts/:contactId', wrap(async (req) => contactService.requireContact(req.userId, req.params.contactId)))
   router.put('/api/live/contacts/:contactId', wrap(async (req) => contactService.updateContact(req.userId, req.params.contactId, req.body || {})))
-  router.delete('/api/live/contacts/:contactId', wrap(async (req) => contactService.deleteContact(req.userId, req.params.contactId)))
+  router.delete('/api/live/contacts/:contactId', wrap(async (req) => bridge.deleteContact(req.userId, req.params.contactId)))
   router.get('/api/live/contacts/:contactId/messages', wrap(async (req) => {
     const limit = Number.parseInt(String(req.query.limit || '60'), 10) || 60
     const sessionId = req.query.sessionId

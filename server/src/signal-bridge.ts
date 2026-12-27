@@ -1,7 +1,7 @@
 import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
-import { isSignalClosed, isTerminalStatus, type LiveService, type SessionRecord } from './live-service'
+import { isSignalClosed, isTerminalStatus, ValidationError, type LiveService, type SessionRecord } from './live-service'
 import type { ContactService } from './contact-service'
 import { createCallTranscript } from './call-transcript'
 import { readDialogue } from '../../shared/transcript'
@@ -20,6 +20,7 @@ export function browserCloseCode(upstreamCode: number) {
 interface Bridge {
   sessionId: string
   userId: string
+  contactId: string | null
   liveId: string
   upstream: WebSocket | null
   /** 上游尚未连上期间到达的客户端信令帧（顺序补发） */
@@ -104,6 +105,7 @@ export class SignalBridge {
     const bridge: Bridge = {
       sessionId,
       userId,
+      contactId: session.contactId,
       liveId,
       upstream: null,
       pending: [],
@@ -249,6 +251,17 @@ export class SignalBridge {
 
   createSession(userId: string, body: Record<string, unknown>) {
     return this.service.createSession(userId, body, session => this.hangupDetached(session, 'client_start_failed'))
+  }
+
+  deleteContact(userId: string, contactId: string) {
+    if (this.service.isStartingCall(userId, contactId)) throw new ValidationError('该联系人正在拨号，请先取消或挂断再删除')
+    // 后台窗口的 HTTP 心跳可能暂停，信令仍能收到新转写。
+    for (const bridge of this.bridges.values()) {
+      if (bridge.userId === userId && bridge.contactId === contactId && !bridge.finished && !bridge.pendingHangup) {
+        throw new ValidationError('该联系人正在通话，请先挂断再删除')
+      }
+    }
+    return this.contacts.deleteContact(userId, contactId)
   }
 
   async hangup(userId: string, sessionId: string, reason: string, retry = false) {

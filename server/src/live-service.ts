@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { buildCallPrompt, imageIssue } from '../../shared/call-input'
 import { loadConfig } from './config'
+import type { ContactService } from './contact-service'
 import type { DB } from './db'
 import { SignalTicketStore } from './ticket-store'
 import { UPSTREAM_TIMEOUT, currentUpstream, upstreamJson, UpstreamError } from './upstream'
@@ -73,6 +74,7 @@ export class LiveService {
   constructor(
     private db: DB,
     private tickets: SignalTicketStore,
+    private contacts: ContactService,
   ) {}
 
   // ---------- 会话 ----------
@@ -573,6 +575,14 @@ export class LiveService {
           isTerminalStatus(status) ? 1 : 0,
         )
       this.recordEvent(sessionId, '', 'upstream', 'sync_live', upstream)
+      if (result.changes > 0 && isTerminalStatus(status)) {
+        try {
+          this.contacts.recoverCallSummary(sessionId)
+        } catch {
+          // 摘要失败不影响已同步的状态和计费，下次同步时可重试。
+          console.warn(`[live] 通话摘要暂未恢复，sessionId=${sessionId}`)
+        }
+      }
       return result.changes > 0
     } catch (error) {
       console.info(`[live] 同步上游会话失败 sessionId=${sessionId} liveId=${liveId}: ${(error as Error).message}`)
